@@ -89,7 +89,7 @@ optional = true
 [dev-dependencies]
 dhat = "0.3"
 approx = "0.5"
-rstest = "0.28"
+rstest = "0.29"
 serial_test = "4"
 httpmock = "0.9"
 tempfile = "3"

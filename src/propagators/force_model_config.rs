@@ -26,6 +26,7 @@ use crate::orbit_dynamics::ParallelMode;
 use crate::orbit_dynamics::gravity::{GravityModel, GravityModelTideSystem, GravityModelType};
 use crate::orbit_dynamics::tides::SolidTideConfig;
 use crate::propagators::central_body::CentralBody;
+use crate::propagators::precomputed_inputs::PrecomputeTable;
 use crate::spice::SPICEKernel;
 use crate::utils::BraheError;
 
@@ -693,6 +694,14 @@ const PRECOMPUTE_MAX_LAGRANGE_DEGREE: usize = 15;
 ///   `Lagrange { degree }`.
 /// * `ephemeris_interpolation` - Interpolation of the ephemeris channels.
 ///   `Linear`, `Lagrange { degree }` or `HermiteCubic`.
+/// * `table` - [`PrecomputeTable`] the propagator reads and extends.
+///   Propagators built from configurations holding clones of one table share
+///   its nodes. `None` gives each propagator a table of its own.
+///
+/// Two configurations are equal when their five settings are equal; `table`
+/// is not compared, because the table a propagator reads never changes its
+/// results. `table` is not serialized, and a deserialized configuration has
+/// `table: None`.
 ///
 /// # Examples
 ///
@@ -716,7 +725,7 @@ const PRECOMPUTE_MAX_LAGRANGE_DEGREE: usize = 15;
 /// };
 /// assert!(higher_order.validate().is_ok());
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrecomputeConfig {
     /// Grid spacing of the frame-rotation table [s]. Must be finite and
     /// positive. `None` disables the table.
@@ -736,11 +745,37 @@ pub struct PrecomputeConfig {
     /// with `1 <= degree <= 15`, or `HermiteCubic`.
     #[serde(default)]
     pub ephemeris_interpolation: InterpolationMethod,
+    /// Table the propagator reads and extends. Clones of one table share
+    /// their nodes. `None` gives each propagator a table of its own. Not
+    /// serialized and not compared by `==`.
+    #[serde(skip)]
+    pub table: Option<PrecomputeTable>,
+}
+
+impl PartialEq for PrecomputeConfig {
+    /// Compare the five settings fields. `table` is ignored: the table a
+    /// propagator reads never changes its results.
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            frame_rotation_step,
+            ephemeris_step,
+            cache_space_weather,
+            frame_rotation_interpolation,
+            ephemeris_interpolation,
+            table: _,
+        } = self;
+        *frame_rotation_step == other.frame_rotation_step
+            && *ephemeris_step == other.ephemeris_step
+            && *cache_space_weather == other.cache_space_weather
+            && *frame_rotation_interpolation == other.frame_rotation_interpolation
+            && *ephemeris_interpolation == other.ephemeris_interpolation
+    }
 }
 
 impl Default for PrecomputeConfig {
     /// Returns a 600 s frame-rotation grid, a 60 s ephemeris grid, linear
-    /// interpolation in both tables, and space-weather caching enabled.
+    /// interpolation in both tables, space-weather caching enabled, and no
+    /// shared table.
     fn default() -> Self {
         Self {
             frame_rotation_step: Some(600.0),
@@ -748,6 +783,7 @@ impl Default for PrecomputeConfig {
             cache_space_weather: true,
             frame_rotation_interpolation: InterpolationMethod::Linear,
             ephemeris_interpolation: InterpolationMethod::Linear,
+            table: None,
         }
     }
 }
@@ -2366,6 +2402,7 @@ mod tests {
             cache_space_weather: false,
             frame_rotation_interpolation: InterpolationMethod::Linear,
             ephemeris_interpolation: InterpolationMethod::Linear,
+            table: None,
         });
         assert!(config.validate().is_ok());
     }
@@ -2486,6 +2523,63 @@ mod tests {
         object.remove("ephemeris_interpolation");
         let back: PrecomputeConfig = serde_json::from_value(value).unwrap();
         assert_eq!(back, PrecomputeConfig::default());
+    }
+
+    #[test]
+    #[parallel]
+    fn test_PrecomputeConfig_eq_ignores_table() {
+        let a = PrecomputeConfig::default();
+        let b = PrecomputeConfig {
+            table: Some(PrecomputeTable::new()),
+            ..PrecomputeConfig::default()
+        };
+        assert_eq!(a, b);
+        assert_ne!(
+            a,
+            PrecomputeConfig {
+                ephemeris_step: Some(30.0),
+                ..b.clone()
+            }
+        );
+
+        let differing = [
+            PrecomputeConfig {
+                frame_rotation_step: None,
+                ..PrecomputeConfig::default()
+            },
+            PrecomputeConfig {
+                ephemeris_step: None,
+                ..PrecomputeConfig::default()
+            },
+            PrecomputeConfig {
+                cache_space_weather: false,
+                ..PrecomputeConfig::default()
+            },
+            PrecomputeConfig {
+                frame_rotation_interpolation: InterpolationMethod::Lagrange { degree: 3 },
+                ..PrecomputeConfig::default()
+            },
+            PrecomputeConfig {
+                ephemeris_interpolation: InterpolationMethod::HermiteCubic,
+                ..PrecomputeConfig::default()
+            },
+        ];
+        for cfg in &differing {
+            assert_ne!(&a, cfg);
+        }
+    }
+
+    #[test]
+    #[parallel]
+    fn test_PrecomputeConfig_serde_drops_table() {
+        let cfg = PrecomputeConfig {
+            table: Some(PrecomputeTable::new()),
+            ..PrecomputeConfig::default()
+        };
+        let back: PrecomputeConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(back.table.is_none());
+        assert_eq!(back, cfg);
     }
 
     #[test]

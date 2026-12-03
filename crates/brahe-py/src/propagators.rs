@@ -4864,6 +4864,7 @@ impl PyPrecomputeConfig {
                 cache_space_weather,
                 frame_rotation_interpolation: frame_rotation_interpolation.method,
                 ephemeris_interpolation: ephemeris_interpolation.method,
+                table: None,
             },
         }
     }
@@ -6638,7 +6639,7 @@ impl PyForceModelConfig {
                 mass: mass.map(|m| m.source.clone()),
                 frame_transform: frame_transform.map(|f| f.model.clone()).unwrap_or_default(),
                 tides: tides.map(|t| t.config.clone()),
-                precompute: precompute.map(|p| p.config),
+                precompute: precompute.map(|p| p.config.clone()),
             },
         }
     }
@@ -6993,13 +6994,14 @@ impl PyForceModelConfig {
     fn precompute(&self) -> Option<PyPrecomputeConfig> {
         self.config
             .precompute
+            .clone()
             .map(|p| PyPrecomputeConfig { config: p })
     }
 
     /// Set the precomputed-input configuration (None to disable).
     #[setter]
     fn set_precompute(&mut self, precompute: Option<&PyPrecomputeConfig>) {
-        self.config.precompute = precompute.map(|p| p.config);
+        self.config.precompute = precompute.map(|p| p.config.clone());
     }
 
     fn __repr__(&self) -> String {

@@ -1065,6 +1065,54 @@ mod tests {
 
     #[test]
     #[parallel]
+    fn test_par_propagate_to_d_user_table_shared_outside_call() {
+        setup_global_test_eop();
+        let t0 = precompute_epoch();
+        let target = t0 + 3600.0;
+        let table = PrecomputeTable::new();
+        let on_table = Some(PrecomputeConfig {
+            table: Some(table.clone()),
+            ..rotation_step(600.0).unwrap()
+        });
+        let outside = precompute_prop(t0, on_table.clone());
+        let mut props = [
+            precompute_prop(t0, rotation_step(600.0)),
+            precompute_prop(t0, on_table),
+        ];
+        let private = props[0].precompute_handle().unwrap().table();
+
+        par_propagate_to_d(&mut props, target).unwrap();
+
+        let member = props[1].precompute_handle().unwrap();
+        assert!(member.shared());
+        assert!(member.table().ptr_eq(&table));
+        assert!(!member.table().ptr_eq(&private));
+        assert!(
+            props[0]
+                .precompute_handle()
+                .unwrap()
+                .table()
+                .ptr_eq(&private)
+        );
+
+        let outside_table = outside.precompute_handle().unwrap().table();
+        assert!(outside_table.ptr_eq(&table));
+        assert_eq!(outside_table.store_counts(), (1, 0, false));
+        let needs = outside.precompute_handle().unwrap().needs().clone();
+        let stores = outside_table.snapshot(&needs);
+        assert!(stores.covers_span(t0, target));
+        assert!(Arc::ptr_eq(
+            stores.rotation_store().unwrap(),
+            &rotation_store(&props[1])
+        ));
+        assert!(!Arc::ptr_eq(
+            stores.rotation_store().unwrap(),
+            &rotation_store(&props[0])
+        ));
+    }
+
+    #[test]
+    #[parallel]
     fn test_par_propagate_to_d_precompute_matches_serial() {
         setup_global_test_eop();
         let t0 = precompute_epoch();

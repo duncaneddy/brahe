@@ -267,23 +267,25 @@ pub(crate) struct PrecomputeHandle {
 }
 
 impl PrecomputeHandle {
-    /// Create a handle on a private, empty table.
+    /// Create a handle on a user-passed table, or on a private, empty table.
     ///
     /// # Arguments
     ///
     /// * `needs` - Inputs the force model reads
+    /// * `table` - User-passed table, or `None` for a private one
     ///
     /// # Returns
     ///
     /// Handle whose view covers no epoch.
-    fn new(needs: PrecomputeNeeds) -> Self {
+    fn new(needs: PrecomputeNeeds, table: Option<PrecomputeTable>) -> Self {
         let empty = Arc::new(PrecomputeView::empty(&needs));
+        let shared = table.is_some();
         Self {
-            table: Mutex::new(PrecomputeTable::new()),
+            table: Mutex::new(table.unwrap_or_default()),
             view: Mutex::new(Arc::clone(&empty)),
             needs,
             empty,
-            shared: false,
+            shared,
         }
     }
 
@@ -1200,8 +1202,13 @@ impl DNumericalOrbitPropagator {
         // Jacobian and sensitivity providers, which may drive it from
         // multiple threads. Lock acquisition on this uncontended Mutex is
         // ~10 ns; the rotation work it saves dwarfs that.
-        let precompute = PrecomputeNeeds::from_force_config(&force_config)
-            .map(|needs| Arc::new(PrecomputeHandle::new(needs)));
+        let precompute = PrecomputeNeeds::from_force_config(&force_config).map(|needs| {
+            let table = force_config
+                .precompute
+                .as_ref()
+                .and_then(|p| p.table.clone());
+            Arc::new(PrecomputeHandle::new(needs, table))
+        });
         let rotation_cache = Arc::new(Mutex::new(RotationCache::new(
             force_config.central_body.clone(),
             force_config.frame_transform.clone(),
@@ -4125,6 +4132,7 @@ mod tests {
     use crate::propagators::precomputed_inputs::{NodeRange, PrecomputeNeeds};
     use crate::propagators::traits::DStatePropagator;
     use crate::propagators::{IntegratorMethod, PrecomputeConfig, VariationalConfig};
+    use crate::space_weather::{StaticSpaceWeatherProvider, set_global_space_weather_provider};
     use crate::time::TimeSystem;
     use crate::utils::testing::setup_global_test_eop;
     use crate::utils::testing::setup_global_test_gravity_model;
@@ -15613,6 +15621,7 @@ mod tests {
             cache_space_weather: false,
             frame_rotation_interpolation: InterpolationMethod::Linear,
             ephemeris_interpolation: InterpolationMethod::Linear,
+            table: None,
         }
     }
 
@@ -15681,8 +15690,8 @@ mod tests {
     fn test_precompute_rotation_deterministic_across_entry_points() {
         setup_global_test_eop();
         let pre = Some(precompute_rotation_only());
-        let mut single = precompute_prop(precompute_rk4_30s(), pre);
-        let mut stepped = precompute_prop(precompute_rk4_30s(), pre);
+        let mut single = precompute_prop(precompute_rk4_30s(), pre.clone());
+        let mut stepped = precompute_prop(precompute_rk4_30s(), pre.clone());
         let mut split = precompute_prop(precompute_rk4_30s(), pre);
         let t0 = single.initial_epoch();
         let target = t0 + 86400.0;
@@ -15723,7 +15732,7 @@ mod tests {
     fn test_precompute_rotation_after_reinitialize() {
         setup_global_test_eop();
         let pre = Some(precompute_rotation_only());
-        let mut reused = precompute_prop(precompute_rk4_30s(), pre);
+        let mut reused = precompute_prop(precompute_rk4_30s(), pre.clone());
         let (t0, x0) = precompute_test_epoch_state();
         reused.propagate_to(t0 + 86400.0).unwrap();
 
@@ -15928,7 +15937,7 @@ mod tests {
     fn test_precompute_handle_refresh_copy_on_write() {
         setup_global_test_eop();
         let pre = Some(precompute_rotation_only());
-        let mut first = precompute_prop(NumericalPropagationConfig::default(), pre);
+        let mut first = precompute_prop(NumericalPropagationConfig::default(), pre.clone());
         let mut second = precompute_prop(NumericalPropagationConfig::default(), pre);
         let t0 = first.initial_epoch();
         let table = first.precompute_handle().unwrap().table();
@@ -16209,7 +16218,7 @@ mod tests {
         setup_global_test_eop();
         let pre = Some(precompute_rotation_only());
         let moon = ForceModelConfig {
-            precompute: pre,
+            precompute: pre.clone(),
             ..ForceModelConfig::for_body(
                 CentralBody::Moon,
                 GravityConfiguration::PointMass,
@@ -16227,10 +16236,13 @@ mod tests {
             precompute,
             ..ForceModelConfig::earth_gravity()
         };
-        assert_eq!(PrecomputeNeeds::from_force_config(&era_config(pre)), None);
+        assert_eq!(
+            PrecomputeNeeds::from_force_config(&era_config(pre.clone())),
+            None
+        );
         assert!(
             PrecomputeNeeds::from_force_config(&ForceModelConfig {
-                precompute: pre,
+                precompute: pre.clone(),
                 ..ForceModelConfig::earth_gravity()
             })
             .is_some()
@@ -16263,6 +16275,7 @@ mod tests {
             cache_space_weather: false,
             frame_rotation_interpolation: InterpolationMethod::Linear,
             ephemeris_interpolation: InterpolationMethod::Linear,
+            table: None,
         }
     }
 
@@ -16732,6 +16745,7 @@ mod tests {
             cache_space_weather: true,
             frame_rotation_interpolation: InterpolationMethod::Linear,
             ephemeris_interpolation: InterpolationMethod::Linear,
+            table: None,
         }));
         let uncached = run(None);
         assert_eq!(cached, uncached);
@@ -16755,6 +16769,7 @@ mod tests {
                     cache_space_weather: true,
                     frame_rotation_interpolation: InterpolationMethod::Linear,
                     ephemeris_interpolation: InterpolationMethod::Linear,
+                    table: None,
                 }),
                 ..ForceModelConfig::default()
             },
@@ -16775,5 +16790,374 @@ mod tests {
         assert!(sw.holds(first, last));
         assert!(!sw.holds(first - 1, first - 1));
         assert!(!sw.holds(last + 1, last + 1));
+    }
+
+    // ----- Shared precompute tables -----
+
+    /// RK4 30 s propagator with the `ForceModelConfig::default()` forces
+    /// (20x20 gravity, NRLMSISE-00 drag, SRP, Sun and Moon from DE440s, full
+    /// Earth rotation) and `precompute`.
+    fn full_force_prop(
+        epoch: Epoch,
+        state: DVector<f64>,
+        precompute: PrecomputeConfig,
+    ) -> DNumericalOrbitPropagator {
+        DNumericalOrbitPropagator::new(
+            epoch,
+            state,
+            precompute_rk4_30s(),
+            ForceModelConfig {
+                precompute: Some(precompute),
+                ..ForceModelConfig::default()
+            },
+            Some(default_test_params()),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// RK4 30 s propagator with `ForceModelConfig::earth_gravity()` forces,
+    /// DE440s third bodies and `precompute`.
+    fn third_body_prop(
+        bodies: &[ThirdBody],
+        precompute: PrecomputeConfig,
+    ) -> DNumericalOrbitPropagator {
+        let (epoch, state) = precompute_test_epoch_state();
+        DNumericalOrbitPropagator::new(
+            epoch,
+            state,
+            precompute_rk4_30s(),
+            ForceModelConfig {
+                third_body: Some(bodies.iter().map(|body| body.clone().into()).collect()),
+                precompute: Some(precompute),
+                ..ForceModelConfig::earth_gravity()
+            },
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// RK4 30 s propagator with Earth gravity, NRLMSISE-00 drag and `precompute`.
+    fn nrlmsise_drag_prop(precompute: PrecomputeConfig) -> DNumericalOrbitPropagator {
+        let (epoch, state) = precompute_test_epoch_state();
+        DNumericalOrbitPropagator::new(
+            epoch,
+            state,
+            precompute_rk4_30s(),
+            ForceModelConfig {
+                drag: Some(DragConfiguration {
+                    model: AtmosphericModel::NRLMSISE00(NRLMSISE00Config::default()),
+                    area: ParameterSource::Value(10.0),
+                    cd: ParameterSource::Value(2.2),
+                    body: None,
+                }),
+                mass: Some(ParameterSource::Value(1000.0)),
+                precompute: Some(precompute),
+                ..ForceModelConfig::earth_gravity()
+            },
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Assert two state vectors are bitwise equal.
+    fn assert_bitwise_equal(a: &DVector<f64>, b: &DVector<f64>) {
+        let a_bits: Vec<u64> = a.iter().map(|x| x.to_bits()).collect();
+        let b_bits: Vec<u64> = b.iter().map(|x| x.to_bits()).collect();
+        assert_eq!(a_bits, b_bits);
+    }
+
+    /// Restores the test space-weather provider when dropped.
+    struct RestoreTestSpaceWeather;
+
+    impl Drop for RestoreTestSpaceWeather {
+        fn drop(&mut self) {
+            setup_global_test_space_weather();
+        }
+    }
+
+    #[rstest]
+    #[case(InterpolationMethod::Linear)]
+    #[case(InterpolationMethod::Lagrange { degree: 3 })]
+    #[case(InterpolationMethod::HermiteCubic)]
+    #[serial]
+    fn test_precompute_shared_table_matches_private(#[case] method: InterpolationMethod) {
+        setup_global_test_eop();
+        setup_global_test_space_weather();
+        crate::utils::testing::setup_global_test_spice();
+        let (t0, _) = precompute_test_epoch_state();
+        let target = t0 + 6.0 * 3600.0;
+        let table = PrecomputeTable::new();
+        let private = PrecomputeConfig {
+            frame_rotation_interpolation: match method {
+                InterpolationMethod::HermiteCubic => InterpolationMethod::Linear,
+                other => other,
+            },
+            ephemeris_interpolation: method,
+            ..PrecomputeConfig::default()
+        };
+        let shared = PrecomputeConfig {
+            table: Some(table.clone()),
+            ..private.clone()
+        };
+        let state = |i: usize| {
+            let oe = Vector6::new(
+                R_EARTH + 500e3 + 20e3 * i as f64,
+                0.001,
+                97.8,
+                15.0,
+                30.0,
+                45.0 + 30.0 * i as f64,
+            );
+            DVector::from_column_slice(state_koe_to_eci(oe, AngleFormat::Degrees).as_slice())
+        };
+
+        for i in 0..5 {
+            let mut on_table = full_force_prop(t0, state(i), shared.clone());
+            let mut own = full_force_prop(t0, state(i), private.clone());
+            on_table.propagate_to(target).unwrap();
+            own.propagate_to(target).unwrap();
+            assert!(on_table.precompute_handle().unwrap().table().ptr_eq(&table));
+            assert!(!own.precompute_handle().unwrap().table().ptr_eq(&table));
+            assert_bitwise_equal(&on_table.current_state(), &own.current_state());
+        }
+        assert_eq!(table.store_counts(), (1, 2, true));
+    }
+
+    #[test]
+    #[serial]
+    fn test_precompute_shared_table_serial_reuse_computes_nothing() {
+        setup_global_test_eop();
+        setup_global_test_space_weather();
+        crate::utils::testing::setup_global_test_spice();
+        let (t0, state) = precompute_test_epoch_state();
+        let target = t0 + 3600.0;
+        let precompute = PrecomputeConfig {
+            table: Some(PrecomputeTable::new()),
+            ..PrecomputeConfig::default()
+        };
+        let counters = |prop: &DNumericalOrbitPropagator| {
+            let view = precompute_view(prop);
+            (
+                view.rotation_nodes_computed(),
+                view.ephemeris_store(&ChannelRole::ThirdBody(0))
+                    .unwrap()
+                    .nodes_computed,
+                view.ephemeris_store(&ChannelRole::ThirdBody(1))
+                    .unwrap()
+                    .nodes_computed,
+                view.space_weather().unwrap().days_filled(),
+            )
+        };
+
+        let mut first = full_force_prop(t0, state.clone(), precompute.clone());
+        first.propagate_to(target).unwrap();
+        let filled = counters(&first);
+        assert!(filled.0 > 0 && filled.1 > 0 && filled.2 > 0 && filled.3 > 0);
+
+        let mut second = full_force_prop(t0, state, precompute);
+        second.propagate_to(target).unwrap();
+        assert_eq!(counters(&second), filled);
+        assert!(Arc::ptr_eq(
+            precompute_view(&second).rotation_store().unwrap(),
+            precompute_view(&first).rotation_store().unwrap()
+        ));
+        assert_bitwise_equal(&second.current_state(), &first.current_state());
+    }
+
+    #[test]
+    #[serial]
+    fn test_precompute_shared_table_cross_model_serial() {
+        setup_global_test_eop();
+        crate::utils::testing::setup_global_test_spice();
+        let (t0, _) = precompute_test_epoch_state();
+        let table = PrecomputeTable::new();
+        let shared = PrecomputeConfig {
+            table: Some(table.clone()),
+            ..PrecomputeConfig::default()
+        };
+        let sun = ChannelRole::ThirdBody(0);
+
+        let mut sun_only = third_body_prop(&[ThirdBody::Sun], shared.clone());
+        sun_only.propagate_to(t0 + 3600.0).unwrap();
+        let first_view = precompute_view(&sun_only);
+        let first_sun = Arc::clone(first_view.ephemeris_store(&sun).unwrap());
+        let first_coverage = first_sun.coverage().unwrap();
+        assert_eq!(table.store_counts(), (1, 1, false));
+
+        let mut sun_moon = third_body_prop(&[ThirdBody::Sun, ThirdBody::Moon], shared);
+        sun_moon.propagate_to(t0 + 7200.0).unwrap();
+        let second_view = precompute_view(&sun_moon);
+        let second_sun = second_view.ephemeris_store(&sun).unwrap();
+        let second_coverage = second_sun.coverage().unwrap();
+        assert_eq!(second_coverage.k_min, first_coverage.k_min);
+        assert!(second_coverage.k_max > first_coverage.k_max);
+        assert_eq!(
+            second_sun.nodes_computed - first_sun.nodes_computed,
+            (second_coverage.k_max - first_coverage.k_max) as usize
+        );
+        assert!(
+            second_view
+                .ephemeris_store(&ChannelRole::ThirdBody(1))
+                .unwrap()
+                .nodes_computed
+                > 0
+        );
+        assert_eq!(table.store_counts(), (1, 2, false));
+
+        let private = PrecomputeConfig::default();
+        let mut sun_only_twin = third_body_prop(&[ThirdBody::Sun], private.clone());
+        sun_only_twin.propagate_to(t0 + 3600.0).unwrap();
+        let mut sun_moon_twin = third_body_prop(&[ThirdBody::Sun, ThirdBody::Moon], private);
+        sun_moon_twin.propagate_to(t0 + 7200.0).unwrap();
+        assert_bitwise_equal(&sun_only.current_state(), &sun_only_twin.current_state());
+        assert_bitwise_equal(&sun_moon.current_state(), &sun_moon_twin.current_state());
+    }
+
+    #[test]
+    #[serial]
+    fn test_precompute_shared_table_backward() {
+        setup_global_test_eop();
+        setup_global_test_space_weather();
+        crate::utils::testing::setup_global_test_spice();
+        let (t0, state) = precompute_test_epoch_state();
+        let table = PrecomputeTable::new();
+        let shared = PrecomputeConfig {
+            table: Some(table.clone()),
+            ..PrecomputeConfig::default()
+        };
+
+        let mut forward = full_force_prop(t0, state, shared.clone());
+        forward.propagate_to(t0 + 3600.0).unwrap();
+        let start = forward.current_state();
+
+        let mut backward = full_force_prop(t0 + 3600.0, start.clone(), shared);
+        backward.propagate_to(t0 - 3600.0).unwrap();
+        let mut twin = full_force_prop(t0 + 3600.0, start, PrecomputeConfig::default());
+        twin.propagate_to(t0 - 3600.0).unwrap();
+        assert_eq!(backward.current_epoch(), t0 - 3600.0);
+        assert_bitwise_equal(&backward.current_state(), &twin.current_state());
+
+        let (first, last) = SpaceWeatherStore::day_range(t0 - 3600.0, t0 + 3600.0);
+        let view = precompute_view(&backward);
+        assert!(view.space_weather().unwrap().holds(first, last));
+        assert!(view.covers_span(t0 - 3600.0, t0 + 3600.0));
+    }
+
+    #[test]
+    #[parallel]
+    fn test_precompute_shared_table_clear_between_calls() {
+        setup_global_test_eop();
+        let (t0, _) = precompute_test_epoch_state();
+        let table = PrecomputeTable::new();
+        let mut prop = precompute_prop(
+            precompute_rk4_30s(),
+            Some(PrecomputeConfig {
+                table: Some(table.clone()),
+                ..precompute_rotation_only()
+            }),
+        );
+        let mut twin = precompute_prop(precompute_rk4_30s(), Some(precompute_rotation_only()));
+
+        prop.propagate_to(t0 + 3600.0).unwrap();
+        twin.propagate_to(t0 + 3600.0).unwrap();
+        assert_eq!(table.store_counts(), (1, 0, false));
+        table.clear();
+        assert_eq!(table.store_counts(), (0, 0, false));
+
+        prop.propagate_to(t0 + 7200.0).unwrap();
+        twin.propagate_to(t0 + 7200.0).unwrap();
+        assert_bitwise_equal(&prop.current_state(), &twin.current_state());
+        assert_eq!(table.store_counts(), (1, 0, false));
+        let needs = prop.precompute_handle().unwrap().needs().clone();
+        assert!(table.snapshot(&needs).covers_span(t0 + 3600.0, t0 + 7200.0));
+    }
+
+    #[test]
+    #[serial]
+    fn test_precompute_shared_table_clear_picks_up_provider_change() {
+        setup_global_test_eop();
+        setup_global_test_space_weather();
+        let _restore = RestoreTestSpaceWeather;
+        let (t0, x0) = precompute_test_epoch_state();
+        let target = t0 + 3600.0;
+        let table = PrecomputeTable::new();
+        let space_weather_only = PrecomputeConfig {
+            frame_rotation_step: None,
+            ephemeris_step: None,
+            cache_space_weather: true,
+            ..PrecomputeConfig::default()
+        };
+        let shared = PrecomputeConfig {
+            table: Some(table.clone()),
+            ..space_weather_only.clone()
+        };
+
+        let mut prop = nrlmsise_drag_prop(shared.clone());
+        prop.propagate_to(target).unwrap();
+        let before = prop.current_state();
+        assert_eq!(table.store_counts(), (0, 0, true));
+
+        set_global_space_weather_provider(StaticSpaceWeatherProvider::from_values(
+            6.0, 80.0, 250.0, 250.0, 200,
+        ));
+        let mut stale = nrlmsise_drag_prop(shared);
+        stale.propagate_to(target).unwrap();
+        assert_bitwise_equal(&stale.current_state(), &before);
+
+        table.clear();
+        prop.reinitialize(t0, x0, None);
+        prop.propagate_to(target).unwrap();
+        let mut fresh = nrlmsise_drag_prop(space_weather_only);
+        fresh.propagate_to(target).unwrap();
+        assert_ne!(fresh.current_state(), before);
+        assert_bitwise_equal(&prop.current_state(), &fresh.current_state());
+        assert_eq!(table.store_counts(), (0, 0, true));
+    }
+
+    #[test]
+    #[parallel]
+    fn test_precompute_shared_table_unused_when_nothing_applies() {
+        setup_global_test_eop();
+        let (t0, state) = precompute_test_epoch_state();
+        let table = PrecomputeTable::new();
+        let low_precision = |body: ThirdBody| ThirdBodyConfiguration {
+            ephemeris_source: EphemerisSource::LowPrecision,
+            ..body.into()
+        };
+        let mut prop = DNumericalOrbitPropagator::new(
+            t0,
+            state,
+            precompute_rk4_30s(),
+            ForceModelConfig {
+                frame_transform: FrameTransformationModel::EarthRotationOnly,
+                third_body: Some(vec![
+                    low_precision(ThirdBody::Sun),
+                    low_precision(ThirdBody::Moon),
+                ]),
+                precompute: Some(PrecomputeConfig {
+                    table: Some(table.clone()),
+                    ..PrecomputeConfig::default()
+                }),
+                ..ForceModelConfig::earth_gravity()
+            },
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        prop.propagate_to(t0 + 3600.0).unwrap();
+        assert_eq!(prop.current_epoch(), t0 + 3600.0);
+        assert!(prop.precompute_handle().is_none());
+        assert_eq!(table.store_counts(), (0, 0, false));
     }
 }

@@ -246,6 +246,9 @@ pub(crate) struct PrecomputeHandle {
     view: Mutex<Arc<PrecomputeView>>,
     /// View holding no nodes, stored while a refresh builds the next view.
     empty: Arc<PrecomputeView>,
+    /// Whether the table was passed in by the user rather than created for
+    /// this propagator.
+    shared: bool,
 }
 
 impl PrecomputeHandle {
@@ -265,6 +268,7 @@ impl PrecomputeHandle {
             view: Mutex::new(Arc::clone(&empty)),
             needs,
             empty,
+            shared: false,
         }
     }
 
@@ -275,6 +279,16 @@ impl PrecomputeHandle {
     /// The handle's needs.
     pub(crate) fn needs(&self) -> &PrecomputeNeeds {
         &self.needs
+    }
+
+    /// Whether the table was passed in by the user.
+    ///
+    /// # Returns
+    ///
+    /// `true` for a user-passed table, `false` for a table created for this
+    /// propagator.
+    pub(crate) fn shared(&self) -> bool {
+        self.shared
     }
 
     /// The table the handle reads.

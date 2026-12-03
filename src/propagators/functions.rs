@@ -200,10 +200,11 @@ struct PrecomputeGroup {
 /// distinct set of inputs its members need, over the union of the spans (from
 /// the current epoch to `target_epoch`) of the members needing those inputs,
 /// computing missing nodes in parallel on the brahe thread pool, so
-/// propagating a member does not extend the shared stores. Members without a user table have already adopted the
-/// common table when an error is returned. Members with different force models
-/// share the stores their models have in common, and no store is extended over
-/// a span only a member with another force model propagates through.
+/// propagating a member does not extend the shared stores. Members without a
+/// user table have already adopted the common table when an error is returned.
+/// Members with different force models share the stores their models have in
+/// common, and no store is extended over a span only a member with another
+/// force model propagates through.
 ///
 /// No events are processed here, so a propagator that an event stops at or
 /// after its current epoch still contributes its span, and an EOP or SPICE

@@ -1615,10 +1615,12 @@ impl Drop for Checkout<'_> {
 /// whose `table` holds clones of one table read and extend the same nodes: a
 /// propagator computes only the nodes no other propagator on the table has
 /// computed yet, and its results are bit-identical to those of a propagator
-/// with a table of its own. Nodes for different grid steps, interpolation
-/// methods and ephemeris sources are held separately, so propagators with
-/// different force models can share one table and reuse the nodes their
-/// models have in common.
+/// with a table of its own. Frame-rotation nodes are held per grid step and
+/// shared by every interpolation method; ephemeris nodes are held per query
+/// (body, center and ephemeris source), grid step and whether derivatives are
+/// stored (`HermiteCubic`); space-weather values are held per UT1 day.
+/// Propagators with different force models can therefore share one table and
+/// reuse the nodes their models have in common.
 ///
 /// Clones refer to the same table. The table can be shared across threads,
 /// for example by propagators run with

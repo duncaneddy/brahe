@@ -95,13 +95,14 @@ pub fn par_propagate_to_s<P: SStatePropagator + Send>(
 /// table they read. For each group the tables are extended once per distinct
 /// precompute need over the union of only the spans of the members that have
 /// that need, so the group evaluates each table node once. Each member then
-/// refreshes its view of the table over its own span. Tables are built over
-/// the requested span of every propagator not already terminated when the
-/// call starts, before any propagator processes events, so a propagator that
-/// an event stops at or after its start epoch still contributes its span, and
-/// an EOP or SPICE coverage error for that span can be returned where serial
-/// `propagate_to` would not reach it. Other propagator types build no shared
-/// tables.
+/// reads the table over its own span. Members without a user table have
+/// already adopted the common table when the call returns an error. Tables
+/// are built over the requested span of every propagator not already
+/// terminated when the call starts, before any propagator processes events,
+/// so a propagator that an event stops at or after its start epoch still
+/// contributes its span, and an EOP or SPICE coverage error for that span can
+/// be returned where serial `propagate_to` would not reach it. Other
+/// propagator types build no shared tables.
 ///
 /// This is useful for:
 /// - Numerical orbit propagators with STM/sensitivity matrices
@@ -203,8 +204,9 @@ struct PrecomputeGroup {
 /// distinct set of inputs its members need, over the union of the spans (from
 /// the current epoch to `target_epoch`) of the members needing those inputs,
 /// computing missing nodes in parallel on the brahe thread pool. Every member
-/// then refreshes its view over its own span, so propagating it reads the
-/// shared stores without extending them. Members with different force models
+/// then reads the table over its own span, so propagating it does not extend
+/// the shared stores. Members without a user table have already adopted the
+/// common table when an error is returned. Members with different force models
 /// share the stores their models have in common, and no store is extended over
 /// a span only a member with another force model propagates through.
 ///

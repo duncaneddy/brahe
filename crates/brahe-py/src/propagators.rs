@@ -3547,8 +3547,9 @@ impl PyKeplerianPropagator {
 /// holds no shared `PrecomputeTable` adopt one common table, and instances are grouped
 /// by the table they read. For each group the tables are extended once per distinct
 /// precompute need over the union of only the spans of the members that have that need,
-/// so the group evaluates each table node once, and each member then refreshes its view
-/// of the table over its own span. Tables are built over the requested span of every
+/// so the group evaluates each table node once, and each member then reads the table
+/// over its own span. Members without a user table have already adopted the common
+/// table when the call raises an error. Tables are built over the requested span of every
 /// propagator not already terminated when the call starts, before any propagator
 /// processes events, so a propagator that an event stops at or after its start epoch
 /// still contributes its span, and an EOP or SPICE coverage error for that span can be
@@ -4770,9 +4771,12 @@ impl PyTidesConfiguration {
 /// ``table`` is the same table read and extend the same nodes: a propagator
 /// computes only the nodes no other propagator on the table has computed yet,
 /// and its results are bit-identical to those of a propagator with a private
-/// table. Nodes for different steps, interpolation methods, and ephemeris
-/// sources are held separately, so propagators with different force models
-/// can share one table and reuse the nodes their models have in common.
+/// table. Frame-rotation nodes are held per grid step and shared by every
+/// interpolation method; ephemeris nodes are held per query (body, center, and
+/// ephemeris source), grid step, and whether derivatives are stored
+/// (``HERMITE_CUBIC``); space-weather values are held per UT1 day. Propagators
+/// with different force models can therefore share one table and reuse the
+/// nodes their models have in common.
 ///
 /// The table can be shared by propagators run in parallel threads.
 ///
@@ -4835,7 +4839,7 @@ impl PyPrecomputeTable {
 
 /// Precomputed force-model input configuration.
 ///
-/// Tabulates inputs that depend only on time, once per propagator, and
+/// Tabulates inputs that depend only on time once for each table, and
 /// interpolates them at the exact epoch of every dynamics call. Assigning an
 /// instance to ``ForceModelConfig.precompute`` enables the tables; the default
 /// ``None`` computes every input at each call.
@@ -4848,10 +4852,10 @@ impl PyPrecomputeTable {
 /// ``FrameTransformationModel.FULL_EARTH_ROTATION``.
 ///
 /// ``ephemeris_step`` sets the node spacing of the Sun, Moon, and planet
-/// ephemeris table, and ``cache_space_weather`` enables a per-propagator
-/// space-weather cache for NRLMSISE-00 drag. After the first lookup of a day,
-/// density calls on that day read the cache instead of the shared global
-/// provider and its lock.
+/// ephemeris table, and ``cache_space_weather`` enables a space-weather store
+/// for NRLMSISE-00 drag: the UT1 days covering each propagated span, plus 3
+/// days of history, are read from the global space-weather provider once and
+/// shared through the table, so density calls skip the provider and its lock.
 ///
 /// Values between nodes are interpolated with each table's
 /// ``InterpolationMethod``, ``LINEAR`` by default. The method sets how many
@@ -4873,8 +4877,9 @@ impl PyPrecomputeTable {
 ///         table [s]. Must be finite and positive. None disables the table. Default is 600.0.
 ///     ephemeris_step (float | None, optional): Node spacing of the ephemeris table [s].
 ///         Must be finite and positive. None disables the table. Default is 60.0.
-///     cache_space_weather (bool, optional): Memoize NRLMSISE-00 space-weather
-///         values per UT1 day for each propagator. Default is True.
+///     cache_space_weather (bool, optional): Read the NRLMSISE-00 space-weather values
+///         for the UT1 days covering each propagated span, plus 3 days of history, from
+///         the global provider once and share them through the table. Default is True.
 ///     frame_rotation_interpolation (InterpolationMethod, optional): Interpolation of the
 ///         bias-precession-nutation and polar-motion matrices, elementwise. ``LINEAR`` or
 ///         ``lagrange(degree)`` with ``1 <= degree <= 15``. Default is

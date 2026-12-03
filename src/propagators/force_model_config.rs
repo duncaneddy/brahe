@@ -686,9 +686,10 @@ const PRECOMPUTE_MAX_LAGRANGE_DEGREE: usize = 15;
 ///   `None` disables the table.
 /// * `ephemeris_step` - Grid spacing of the Sun/Moon/third-body ephemeris
 ///   table [s]. `None` disables the table.
-/// * `cache_space_weather` - Cache the NRLMSISE-00 space-weather values per
-///   UT1 day for each propagator, so density calls skip the shared global
-///   provider and its lock after a day's first lookup.
+/// * `cache_space_weather` - Store the NRLMSISE-00 space-weather values per
+///   UT1 day: the days covering each propagated span, plus 3 days of history,
+///   are read from the global space-weather provider once and shared through
+///   the table, so density calls skip the provider and its lock.
 /// * `frame_rotation_interpolation` - Interpolation of the bias-precession-
 ///   nutation and polar-motion matrices, elementwise. `Linear` or
 ///   `Lagrange { degree }`.
@@ -733,9 +734,11 @@ pub struct PrecomputeConfig {
     /// Grid spacing of the ephemeris table [s]. Must be finite and positive.
     /// `None` disables the table.
     pub ephemeris_step: Option<f64>,
-    /// Memoize, per UT1 day, the values NRLMSISE-00 reads from the global
-    /// space-weather provider. Requires daily values constant within a UT1 day
-    /// and Ap values constant within each 3-hour bin.
+    /// Store, per UT1 day, the values NRLMSISE-00 reads from the global
+    /// space-weather provider: the days covering each propagated span, plus 3
+    /// days of history, are read once and shared through the table. Requires
+    /// daily values constant within a UT1 day and Ap values constant within
+    /// each 3-hour bin.
     pub cache_space_weather: bool,
     /// Interpolation of the frame-rotation table: `Linear` or
     /// `Lagrange { degree }` with `1 <= degree <= 15`.

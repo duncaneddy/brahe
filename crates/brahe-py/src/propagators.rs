@@ -3543,14 +3543,17 @@ impl PyKeplerianPropagator {
 /// group is propagated in parallel; results are written back to the original objects
 /// in place, preserving their order.
 ///
-/// Before propagating, `NumericalOrbitPropagator` instances with matching precompute
-/// settings are grouped, and each group shares one set of precomputed tables
-/// covering its members' spans, so the group evaluates each table node once. Tables
-/// are built over the requested span of every propagator not already terminated when
-/// the call starts, before any propagator processes events, so a propagator that an
-/// event stops at or after its start epoch still contributes its span, and an EOP or
-/// SPICE coverage error for that span can be returned where serial `propagate_to`
-/// would not reach it. A terminated propagator remains at the epoch where it stopped;
+/// Before propagating, `NumericalOrbitPropagator` instances whose `PrecomputeConfig`
+/// holds no shared `PrecomputeTable` adopt one common table, and instances are grouped
+/// by the table they read. For each group the tables are extended once per distinct
+/// precompute need over the union of only the spans of the members that have that need,
+/// so the group evaluates each table node once, and each member then refreshes its view
+/// of the table over its own span. Tables are built over the requested span of every
+/// propagator not already terminated when the call starts, before any propagator
+/// processes events, so a propagator that an event stops at or after its start epoch
+/// still contributes its span, and an EOP or SPICE coverage error for that span can be
+/// returned where serial `propagate_to` would not reach it. A terminated propagator
+/// remains at the epoch where it stopped;
 /// every other propagator reaches the target epoch.
 ///
 /// Note: `NumericalPropagator` (with user-defined Python dynamics) is NOT supported because

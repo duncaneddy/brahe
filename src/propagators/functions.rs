@@ -90,15 +90,18 @@ pub fn par_propagate_to_s<P: SStatePropagator + Send>(
 /// `SStatePropagator` (static 6D vectors).
 ///
 /// Before propagating, [`DNumericalOrbitPropagator`] members whose
-/// [`PrecomputeConfig`](crate::propagators::PrecomputeConfig) settings produce
-/// tables holding the same values are grouped, and each group shares one set of
-/// precomputed tables covering its members' spans, so the group evaluates each
-/// table node once. Tables are built over the requested span of every
-/// propagator not already terminated when the call starts, before any
-/// propagator processes events, so a propagator that an event stops at or
-/// after its start epoch still contributes its span, and an EOP or SPICE
-/// coverage error for that span can be returned where serial `propagate_to`
-/// would not reach it. Other propagator types build no shared tables.
+/// [`PrecomputeConfig`](crate::propagators::PrecomputeConfig) holds no shared
+/// [`PrecomputeTable`] adopt one common table, and members are grouped by the
+/// table they read. For each group the tables are extended once per distinct
+/// precompute need over the union of only the spans of the members that have
+/// that need, so the group evaluates each table node once. Each member then
+/// refreshes its view of the table over its own span. Tables are built over
+/// the requested span of every propagator not already terminated when the
+/// call starts, before any propagator processes events, so a propagator that
+/// an event stops at or after its start epoch still contributes its span, and
+/// an EOP or SPICE coverage error for that span can be returned where serial
+/// `propagate_to` would not reach it. Other propagator types build no shared
+/// tables.
 ///
 /// This is useful for:
 /// - Numerical orbit propagators with STM/sensitivity matrices

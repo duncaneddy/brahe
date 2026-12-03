@@ -16082,6 +16082,32 @@ mod tests {
         assert_eq!(prop.current_epoch(), t0 + 7200.0);
     }
 
+    /// Panic hook in place before [`SilencePanics::new`].
+    type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+    /// Replaces the panic hook with a silent one until dropped.
+    ///
+    /// The hook is process-wide, so only `#[serial]` tests may use this.
+    struct SilencePanics(Option<PanicHook>);
+
+    impl SilencePanics {
+        fn new() -> Self {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            SilencePanics(Some(previous))
+        }
+    }
+
+    impl Drop for SilencePanics {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take()
+                && !std::thread::panicking()
+            {
+                std::panic::set_hook(previous);
+            }
+        }
+    }
+
     /// Restores the test EOP provider when dropped.
     struct RestoreTestEOP;
 
@@ -16131,9 +16157,12 @@ mod tests {
         let coverage = handle.view().rotation_coverage();
         assert!(coverage.is_some());
 
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            prop.ensure_precomputed(t0, t0 + 5.0 * 86400.0)
-        }));
+        let result = {
+            let _silence = SilencePanics::new();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prop.ensure_precomputed(t0, t0 + 5.0 * 86400.0)
+            }))
+        };
         assert!(result.is_err());
 
         let view = handle.view();

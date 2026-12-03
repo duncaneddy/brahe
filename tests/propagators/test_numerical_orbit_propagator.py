@@ -7429,6 +7429,26 @@ def test_precompute_shared_table_clear_between_calls():
     assert np.array_equal(prop.current_state(), twin.current_state())
 
 
+def test_precompute_shared_table_retained_advancing_windows_extend_in_place(
+    naif_cache_setup, sw_test_filepath
+):
+    set_global_space_weather_provider(
+        FileSpaceWeatherProvider.from_file(sw_test_filepath, "Hold")
+    )
+    t0 = _shared_table_epoch()
+    shared = PrecomputeConfig(table=PrecomputeTable())
+    windows = [(t0, t0 + 3600.0), (t0 + 3600.0, t0 + 7200.0)]
+
+    retained = []
+    for start, end in windows:
+        on_table = _full_force_prop(start, _shared_table_state(), shared)
+        own = _full_force_prop(start, _shared_table_state(), PrecomputeConfig())
+        on_table.propagate_to(end)
+        own.propagate_to(end)
+        assert np.array_equal(on_table.current_state(), own.current_state())
+        retained.append(on_table)
+
+
 def test_precompute_shared_table_unused_when_nothing_applies(naif_cache_setup):
     t0 = _shared_table_epoch()
     table = PrecomputeTable()

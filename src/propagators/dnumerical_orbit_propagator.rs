@@ -255,6 +255,9 @@ impl RotationCache {
 /// model needs, and the current [`PrecomputeView`] snapshot. Neither mutex is
 /// held while table nodes are computed: [`PrecomputeHandle::refresh`] clones
 /// the table out of its mutex, builds a new view, and only then stores it.
+/// The view is released when a propagation call or the construction-time
+/// acceleration evaluation returns, so a propagator holds no store between
+/// calls.
 pub(crate) struct PrecomputeHandle {
     table: Mutex<PrecomputeTable>,
     needs: PrecomputeNeeds,
@@ -369,6 +372,30 @@ impl PrecomputeHandle {
         restore.armed = false;
         *self.view.lock().unwrap() = Arc::clone(&view);
         Ok(view)
+    }
+
+    /// Replace the current view with one holding no nodes, so the handle
+    /// keeps no store alive and the next extension of the stores it read can
+    /// happen in place.
+    fn release(&self) {
+        let released = std::mem::replace(
+            &mut *self.view.lock().unwrap_or_else(PoisonError::into_inner),
+            Arc::clone(&self.empty),
+        );
+        drop(released);
+    }
+}
+
+/// Releases a propagator's precomputed-input view when dropped, so a
+/// propagator holds no store between propagation calls, including after one
+/// returns an error or unwinds.
+struct ReleaseView(Option<Arc<PrecomputeHandle>>);
+
+impl Drop for ReleaseView {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.release();
+        }
     }
 }
 
@@ -1323,6 +1350,7 @@ impl DNumericalOrbitPropagator {
         let initial_acceleration = if propagation_config.store_accelerations {
             // Use shared_dynamics to get the state derivative
             // Elements [3], [4], [5] are the accelerations (derivative of velocity)
+            let _release = ReleaseView(precompute.clone());
             let dx = shared_dynamics(0.0, &state_eci, Some(&params))?;
             Some(DVector::from_vec(vec![dx[3], dx[4], dx[5]]))
         } else {
@@ -3448,6 +3476,7 @@ impl DNumericalOrbitPropagator {
 
 impl super::traits::DStatePropagator for DNumericalOrbitPropagator {
     fn step_by(&mut self, step_size: f64) -> Result<(), BraheError> {
+        let _release = ReleaseView(self.precompute.clone());
         let target_t = self.t_rel + step_size;
 
         // Check for events at the current epoch before taking any steps.
@@ -3512,6 +3541,7 @@ impl super::traits::DStatePropagator for DNumericalOrbitPropagator {
     }
 
     fn propagate_to(&mut self, target_epoch: Epoch) -> Result<(), BraheError> {
+        let _release = ReleaseView(self.precompute.clone());
         let target_rel = target_epoch - self.epoch_initial;
 
         // Check for events at the current epoch before taking any steps.
@@ -15662,9 +15692,11 @@ mod tests {
         .unwrap()
     }
 
-    /// Current precomputed-input view of a propagator with precomputed inputs.
+    /// Stores the table of a propagator with precomputed inputs holds for its
+    /// force model.
     fn precompute_view(prop: &DNumericalOrbitPropagator) -> Arc<PrecomputeView> {
-        prop.precompute_handle().unwrap().view()
+        let handle = prop.precompute_handle().unwrap();
+        Arc::new(handle.table().snapshot(handle.needs()))
     }
 
     fn position_difference(a: &DVector<f64>, b: &DVector<f64>) -> f64 {
@@ -15959,11 +15991,17 @@ mod tests {
             "a covered span must not replace the shared store"
         );
 
+        first.ensure_precomputed(t0, t0 + 1800.0).unwrap();
         second.propagate_to(t0 + 86400.0).unwrap();
         let extended = Arc::clone(precompute_view(&second).rotation_store().unwrap());
         assert!(!Arc::ptr_eq(&extended, &shared));
         assert!(Arc::ptr_eq(
-            precompute_view(&first).rotation_store().unwrap(),
+            first
+                .precompute_handle()
+                .unwrap()
+                .view()
+                .rotation_store()
+                .unwrap(),
             &shared
         ));
         assert_eq!(
@@ -16047,6 +16085,97 @@ mod tests {
         assert_eq!(store_ptrs(&held), before);
         assert_eq!(held.rotation_coverage(), held_coverage);
         assert!(!held.covers(t0 + 10800.0));
+    }
+
+    #[test]
+    #[serial]
+    fn test_precompute_view_released_after_propagation() {
+        // de440s ends on 2150-01-22, so the Sun store cannot extend two days
+        // past this epoch.
+        setup_global_test_eop();
+        crate::utils::testing::setup_global_test_spice();
+        let (_, state) = precompute_test_epoch_state();
+        let t0 = Epoch::from_datetime(2150, 1, 20, 0, 0, 0.0, 0.0, TimeSystem::UTC);
+        let mut prop = DNumericalOrbitPropagator::new(
+            t0,
+            state,
+            NumericalPropagationConfig {
+                store_accelerations: true,
+                ..precompute_rk4_30s()
+            },
+            ForceModelConfig {
+                third_body: Some(vec![ThirdBody::Sun.into()]),
+                precompute: Some(PrecomputeConfig {
+                    ephemeris_step: Some(60.0),
+                    ..precompute_rotation_only()
+                }),
+                ..ForceModelConfig::earth_gravity()
+            },
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let handle = Arc::clone(prop.precompute_handle().unwrap());
+        let sun = ChannelRole::ThirdBody(0);
+        let assert_released = |handle: &PrecomputeHandle| {
+            assert!(Arc::ptr_eq(&handle.view(), &handle.empty));
+            let stores = handle.table().snapshot(handle.needs());
+            assert!(stores.rotation_nodes_computed() > 0);
+            assert_eq!(Arc::strong_count(stores.rotation_store().unwrap()), 2);
+            assert_eq!(Arc::strong_count(stores.ephemeris_store(&sun).unwrap()), 2);
+        };
+
+        assert_released(&handle);
+        prop.propagate_to(t0 + 3600.0).unwrap();
+        assert_released(&handle);
+        prop.step_by(600.0).unwrap();
+        assert_released(&handle);
+        prop.step_past(t0 + 5000.0).unwrap();
+        assert_released(&handle);
+        assert!(prop.propagate_to(t0 + 2.0 * 86400.0).is_err());
+        assert_released(&handle);
+    }
+
+    #[test]
+    #[serial]
+    fn test_rotation_cache_lineage_kept_across_release() {
+        setup_global_test_eop();
+        let (t0, _) = precompute_test_epoch_state();
+        let needs = PrecomputeNeeds::from_force_config(&ForceModelConfig {
+            precompute: Some(precompute_rotation_only()),
+            ..ForceModelConfig::earth_gravity()
+        })
+        .unwrap();
+        let handle = PrecomputeHandle::new(needs, None);
+        let mut cache = RotationCache::new(
+            CentralBody::Earth,
+            FrameTransformationModel::FullEarthRotation,
+        );
+
+        let view = handle.refresh(t0, t0 + 3600.0).unwrap();
+        let lineage = view.rotation_lineage();
+        cache.get_or_compute(0.0, t0, Some(&view)).unwrap();
+        drop(view);
+        handle.release();
+        assert!(!handle.view().covers(t0 + 60.0));
+
+        let view = handle.refresh(t0 + 60.0, t0 + 60.0).unwrap();
+        assert_eq!(view.rotation_lineage(), lineage);
+        cache.get_or_compute(60.0, t0 + 60.0, Some(&view)).unwrap();
+        assert_eq!(cache.entries.len(), 2);
+        drop(view);
+
+        handle.release();
+        handle.table().clear();
+        let view = handle.refresh(t0 + 120.0, t0 + 120.0).unwrap();
+        assert_ne!(view.rotation_lineage(), lineage);
+        cache
+            .get_or_compute(120.0, t0 + 120.0, Some(&view))
+            .unwrap();
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.lineage, view.rotation_lineage());
     }
 
     #[test]
@@ -17050,6 +17179,49 @@ mod tests {
         let view = precompute_view(&backward);
         assert!(view.space_weather().unwrap().holds(first, last));
         assert!(view.covers_span(t0 - 3600.0, t0 + 3600.0));
+    }
+
+    #[test]
+    #[serial]
+    fn test_precompute_shared_table_retained_advancing_windows_extend_in_place() {
+        setup_global_test_eop();
+        setup_global_test_space_weather();
+        crate::utils::testing::setup_global_test_spice();
+        let (t0, state) = precompute_test_epoch_state();
+        let shared = PrecomputeConfig {
+            table: Some(PrecomputeTable::new()),
+            ..PrecomputeConfig::default()
+        };
+        let windows = [(t0, t0 + 3600.0), (t0 + 3600.0, t0 + 7200.0)];
+        let store_ptrs = |prop: &DNumericalOrbitPropagator| {
+            let view = precompute_view(prop);
+            (
+                Arc::as_ptr(view.rotation_store().unwrap()),
+                Arc::as_ptr(view.ephemeris_store(&ChannelRole::ThirdBody(0)).unwrap()),
+                Arc::as_ptr(view.ephemeris_store(&ChannelRole::ThirdBody(1)).unwrap()),
+                std::ptr::from_ref(view.space_weather().unwrap()),
+            )
+        };
+
+        let mut retained: Vec<DNumericalOrbitPropagator> = Vec::new();
+        let mut ptrs = None;
+        for (start, end) in windows {
+            let mut on_table = full_force_prop(start, state.clone(), shared.clone());
+            let mut own = full_force_prop(start, state.clone(), PrecomputeConfig::default());
+            if let Some(last) = retained.last() {
+                assert!(!precompute_view(last).covers_span(start, end));
+            }
+            on_table.propagate_to(end).unwrap();
+            own.propagate_to(end).unwrap();
+            assert_bitwise_equal(&on_table.current_state(), &own.current_state());
+            assert!(precompute_view(&on_table).covers_span(start, end));
+            let current = store_ptrs(&on_table);
+            if let Some(previous) = ptrs {
+                assert_eq!(current, previous, "a retained propagator pinned a store");
+            }
+            ptrs = Some(current);
+            retained.push(on_table);
+        }
     }
 
     #[test]

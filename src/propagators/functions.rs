@@ -912,12 +912,14 @@ mod tests {
         })
     }
 
-    /// Current precomputed-input view of a propagator with precomputed inputs.
+    /// Stores the table of a propagator with precomputed inputs holds for its
+    /// force model.
     fn view(prop: &DNumericalOrbitPropagator) -> Arc<PrecomputeView> {
-        prop.precompute_handle().unwrap().view()
+        let handle = prop.precompute_handle().unwrap();
+        Arc::new(handle.table().snapshot(handle.needs()))
     }
 
-    /// Frame-rotation store of a propagator's current precomputed-input view.
+    /// Frame-rotation store the table of a propagator holds for its force model.
     fn rotation_store(prop: &DNumericalOrbitPropagator) -> Arc<RotationStore> {
         Arc::clone(view(prop).rotation_store().unwrap())
     }

@@ -10,7 +10,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nalgebra::{SVector, Vector3};
 use rayon::prelude::*;
@@ -45,6 +46,9 @@ use crate::utils::threading::get_thread_pool;
 pub(crate) fn grid_anchor() -> Epoch {
     Epoch::from_jd(2451545.0, TimeSystem::TT)
 }
+
+/// Next [`RotationStore::lineage`].
+static NEXT_ROTATION_LINEAGE: AtomicU64 = AtomicU64::new(0);
 
 /// Tolerance, in grid steps, within which an epoch offset snaps to the nearest node.
 const NODE_SNAP_TOLERANCE: f64 = 1e-9;
@@ -307,6 +311,31 @@ impl<T> NodeStore<T> {
         self.coverage().is_some_and(|cov| cov.contains(&need))
     }
 
+    /// Whether the store holds every node another store holds.
+    ///
+    /// # Arguments
+    /// - `other`: Store on the same grid
+    ///
+    /// # Returns
+    /// - `bool`: `true` when `other` holds no node outside this store's coverage
+    fn contains(&self, other: &NodeStore<T>) -> bool {
+        other.coverage().is_none_or(|cov| self.holds(cov))
+    }
+
+    /// Whether the coverages of two stores overlap or are adjacent.
+    ///
+    /// # Arguments
+    /// - `other`: Store on the same grid
+    ///
+    /// # Returns
+    /// - `bool`: `true` when both hold nodes and their union is contiguous
+    fn touches(&self, other: &NodeStore<T>) -> bool {
+        match (self.coverage(), other.coverage()) {
+            (Some(a), Some(b)) => b.k_min <= a.k_max + 1 && a.k_min <= b.k_max + 1,
+            _ => false,
+        }
+    }
+
     /// Position in the store of node `first`, when nodes `first` through
     /// `first + n - 1` are all held.
     ///
@@ -403,6 +432,32 @@ impl<T> NodeStore<T> {
     }
 }
 
+impl<T: Clone> NodeStore<T> {
+    /// Add the nodes of another store on the same grid that this store lacks.
+    ///
+    /// The coverages must overlap or be adjacent ([`NodeStore::touches`]), so
+    /// the store stays contiguous.
+    ///
+    /// # Arguments
+    /// - `other`: Store on the same grid
+    fn merge(&mut self, other: &NodeStore<T>) {
+        let (Some(cov), Some(other_cov)) = (self.coverage(), other.coverage()) else {
+            return;
+        };
+        if other_cov.k_max > cov.k_max {
+            let skip = (cov.k_max + 1 - other_cov.k_min) as usize;
+            self.nodes.extend(other.nodes.iter().skip(skip).cloned());
+        }
+        if other_cov.k_min < cov.k_min {
+            let n = (cov.k_min - other_cov.k_min) as usize;
+            for node in other.nodes.iter().take(n).rev() {
+                self.nodes.push_front(node.clone());
+            }
+            self.k_min = other_cov.k_min;
+        }
+    }
+}
+
 /// Bias-precession-nutation and polar-motion matrices at nodes of the absolute
 /// grid. Earth rotation angle is always evaluated exactly at the query epoch.
 ///
@@ -412,6 +467,7 @@ impl<T> NodeStore<T> {
 #[derive(Debug, Clone)]
 pub(crate) struct RotationStore {
     store: NodeStore<(SMatrix3, SMatrix3)>,
+    lineage: u64,
     #[cfg(test)]
     pub(crate) nodes_computed: usize,
 }
@@ -424,6 +480,7 @@ impl RotationStore {
     pub(crate) fn new(step: f64) -> Self {
         RotationStore {
             store: NodeStore::new(step),
+            lineage: NEXT_ROTATION_LINEAGE.fetch_add(1, Ordering::Relaxed),
             #[cfg(test)]
             nodes_computed: 0,
         }
@@ -432,6 +489,14 @@ impl RotationStore {
     /// Grid spacing in seconds.
     pub(crate) fn step(&self) -> f64 {
         self.store.step
+    }
+
+    /// Identity shared by a store and its copies.
+    ///
+    /// Each [`RotationStore::new`] store gets a new lineage; clones keep it.
+    /// Stores of one lineage hold equal values at every node they share.
+    pub(crate) fn lineage(&self) -> u64 {
+        self.lineage
     }
 
     /// Node range currently held, or `None` when empty.
@@ -449,20 +514,6 @@ impl RotationStore {
     /// - `bool`: `true` when every node of `need` is held
     pub(crate) fn holds(&self, need: NodeRange) -> bool {
         self.store.holds(need)
-    }
-
-    /// Whether the store holds every node another store holds.
-    ///
-    /// # Arguments
-    /// - `other`: Store to compare with
-    ///
-    /// # Returns
-    /// - `bool`: `true` when `other` holds no node outside this store's coverage
-    pub(crate) fn contains(&self, other: &RotationStore) -> bool {
-        other
-            .store
-            .coverage()
-            .is_none_or(|cov| self.store.holds(cov))
     }
 
     /// Extend the store to cover `need`, computing only missing nodes.
@@ -953,20 +1004,6 @@ impl EphemerisStore {
         self.query == *query && self.store.step == step && self.derivatives == derivatives
     }
 
-    /// Whether the store holds every node another store holds.
-    ///
-    /// # Arguments
-    /// - `other`: Store to compare with
-    ///
-    /// # Returns
-    /// - `bool`: `true` when `other` holds no node outside this store's coverage
-    pub(crate) fn contains(&self, other: &EphemerisStore) -> bool {
-        other
-            .store
-            .coverage()
-            .is_none_or(|cov| self.store.holds(cov))
-    }
-
     /// Node range currently held, or `None` when empty.
     #[cfg(test)]
     pub(crate) fn coverage(&self) -> Option<NodeRange> {
@@ -1275,28 +1312,199 @@ fn take_store<S>(stores: &mut Vec<Arc<S>>, same: impl Fn(&S) -> bool) -> Option<
     Some(stores.swap_remove(i))
 }
 
+/// Stores of one key that can be combined.
+///
+/// Two stores with the same key hold equal values wherever both hold a node,
+/// so combining them never conflicts.
+trait MergeStore: Clone {
+    /// Whether the store holds every node `other` holds.
+    fn contains(&self, other: &Self) -> bool;
+
+    /// Whether [`MergeStore::merge`] can combine the two stores.
+    fn touches(&self, other: &Self) -> bool;
+
+    /// Add the nodes of `other` this store lacks; requires
+    /// [`MergeStore::touches`].
+    fn merge(&mut self, other: &Self);
+}
+
+impl MergeStore for RotationStore {
+    fn contains(&self, other: &Self) -> bool {
+        self.store.contains(&other.store)
+    }
+
+    fn touches(&self, other: &Self) -> bool {
+        self.store.touches(&other.store)
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.store.merge(&other.store);
+    }
+}
+
+impl MergeStore for EphemerisStore {
+    fn contains(&self, other: &Self) -> bool {
+        self.store.contains(&other.store)
+    }
+
+    fn touches(&self, other: &Self) -> bool {
+        self.store.touches(&other.store)
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.store.merge(&other.store);
+    }
+}
+
+impl MergeStore for SpaceWeatherStore {
+    fn contains(&self, other: &Self) -> bool {
+        other.days.keys().all(|day| self.days.contains_key(day))
+    }
+
+    fn touches(&self, _other: &Self) -> bool {
+        true
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for (day, values) in &other.days {
+            self.days.entry(*day).or_insert(*values);
+        }
+    }
+}
+
+/// Store to keep when a store taken out of a table returns to a slot that
+/// meanwhile holds another store with the same key.
+///
+/// A store holding every node of the other is kept. Stores whose coverages
+/// overlap or are adjacent are merged into `ours`. Of two disjoint stores,
+/// `ours` is kept unless only `current` holds the span.
+///
+/// # Arguments
+/// - `current`: The slot's store
+/// - `ours`: The returning store; extended in place when merged
+/// - `holds_need`: Whether a store holds the span the view needs
+///
+/// # Returns
+/// - `Arc<S>`: The store the slot holds afterwards
+fn resolve_store<S: MergeStore>(
+    current: &Arc<S>,
+    ours: &mut Arc<S>,
+    holds_need: impl Fn(&S) -> bool,
+) -> Arc<S> {
+    if current.contains(ours) {
+        return Arc::clone(current);
+    }
+    if !ours.contains(current) {
+        if ours.touches(current) {
+            Arc::make_mut(ours).merge(current);
+        } else if !holds_need(ours) && holds_need(current) {
+            return Arc::clone(current);
+        }
+    }
+    Arc::clone(ours)
+}
+
 /// Return a store taken out of a table list.
 ///
-/// When the list meanwhile gained a store with the same key that `keep`
-/// accepts, that store is kept and `store` is replaced by it; otherwise `store`
-/// is installed.
+/// A store the list meanwhile gained for the same key is combined with the
+/// returning one by [`resolve_store`]; otherwise `store` is installed.
 ///
 /// # Arguments
 /// - `stores`: The table's stores of one kind
 /// - `store`: Store to return; set to the store the list holds afterwards
 /// - `same`: Whether a store has the same key as `store`
-/// - `keep`: Whether the list's store (first argument) should be kept instead of `store`
-///   (second argument)
-fn reinstall_store<S>(
+/// - `holds_need`: Whether a store holds the span the view needs
+fn reinstall_store<S: MergeStore>(
     stores: &mut Vec<Arc<S>>,
     store: &mut Arc<S>,
     same: impl Fn(&S) -> bool,
-    keep: impl Fn(&S, &S) -> bool,
+    holds_need: impl Fn(&S) -> bool,
 ) {
     match stores.iter().position(|s| same(s)) {
-        Some(i) if keep(&stores[i], store) => *store = Arc::clone(&stores[i]),
-        Some(i) => stores[i] = Arc::clone(store),
+        Some(i) => {
+            let kept = resolve_store(&stores[i], store, holds_need);
+            stores[i] = Arc::clone(&kept);
+            *store = kept;
+        }
         None => stores.push(Arc::clone(store)),
+    }
+}
+
+/// Stores a [`PrecomputeTable::view`] took out of its table to extend.
+///
+/// The taken stores live in `view` at the recorded positions. They are
+/// returned to the table by [`Checkout::finish`], or on drop when node
+/// computation panics, so no store is lost.
+struct Checkout<'a> {
+    table: &'a PrecomputeTable,
+    view: Option<PrecomputeView>,
+    /// Position in the view and span to hold of each taken ephemeris store.
+    ephemeris: Vec<(usize, NodeRange)>,
+    /// Span the taken rotation store must hold.
+    rotation: Option<NodeRange>,
+    /// Days the taken space-weather store must hold.
+    space_weather: Option<(i64, i64)>,
+}
+
+impl Checkout<'_> {
+    /// Return the taken stores to the table.
+    ///
+    /// Each view slot is set to the store the table holds afterwards.
+    fn reinstall(&mut self) {
+        let Some(view) = self.view.as_mut() else {
+            return;
+        };
+        if self.ephemeris.is_empty() && self.rotation.is_none() && self.space_weather.is_none() {
+            return;
+        }
+        let mut stores = self.table.stores();
+        for &(i, need) in &self.ephemeris {
+            let store = &mut view.ephemeris[i];
+            let (query, step, derivatives) =
+                (store.query().clone(), store.step(), store.derivatives());
+            reinstall_store(
+                &mut stores.ephemeris,
+                store,
+                |s| s.has_key(&query, step, derivatives),
+                |s| s.holds(need),
+            );
+        }
+        if let (Some(need), Some((store, _))) = (self.rotation, view.rotation.as_mut()) {
+            let step = store.step();
+            reinstall_store(
+                &mut stores.rotation,
+                store,
+                |s| s.step() == step,
+                |s| s.holds(need),
+            );
+        }
+        if let (Some((first, last)), Some(store)) =
+            (self.space_weather, view.space_weather.as_mut())
+        {
+            let kept = match &stores.space_weather {
+                Some(current) => resolve_store(current, store, |s| s.holds(first, last)),
+                None => Arc::clone(store),
+            };
+            stores.space_weather = Some(Arc::clone(&kept));
+            *store = kept;
+        }
+    }
+
+    /// Return the taken stores to the table and hand out the view.
+    ///
+    /// # Returns
+    /// - `PrecomputeView`: The view, sharing the stores the table holds afterwards
+    fn finish(mut self) -> PrecomputeView {
+        self.reinstall();
+        self.view
+            .take()
+            .expect("checkout view is set before finishing")
+    }
+}
+
+impl Drop for Checkout<'_> {
+    fn drop(&mut self) {
+        self.reinstall();
     }
 }
 
@@ -1326,7 +1534,7 @@ impl PrecomputeTable {
     /// [`PrecomputeTable::view`] recreates and refills the stores it needs.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn clear(&self) {
-        *self.inner.lock().unwrap() = TableStores::default();
+        *self.stores() = TableStores::default();
     }
 
     /// Whether two handles share the same stores.
@@ -1347,9 +1555,12 @@ impl PrecomputeTable {
     /// Stores that hold the span are shared with the table. Each store that
     /// does not is taken out of the table, extended without holding the table
     /// lock, and returned: in place when no other view holds it, otherwise as
-    /// an extended copy. A store the table meanwhile regained for the same key
-    /// is kept when it holds the span and every node of the returned store.
-    /// Stores taken out are returned to the table on error as well.
+    /// an extended copy. When the table meanwhile regained a store for the same
+    /// key, the two are combined as [`MergeStore`] stores are resolved: the
+    /// wider is kept, overlapping or adjacent stores are merged, and of two
+    /// disjoint stores the one holding the span is kept. Stores taken out are
+    /// returned to the table on error and when node computation panics, in
+    /// whatever state they reached; no node is computed while the lock is held.
     ///
     /// # Arguments
     /// - `needs`: Inputs the force model reads
@@ -1368,11 +1579,15 @@ impl PrecomputeTable {
         let days = needs
             .space_weather
             .then(|| SpaceWeatherStore::day_range(start, end));
-        let mut taken_ephemeris = Vec::new();
-        let mut taken_rotation = None;
-        let mut taken_space_weather = None;
-        let mut view = {
-            let mut stores = self.inner.lock().unwrap();
+        let mut checkout = Checkout {
+            table: self,
+            view: None,
+            ephemeris: Vec::new(),
+            rotation: None,
+            space_weather: None,
+        };
+        {
+            let mut stores = self.stores();
             let mut view = stores.snapshot(needs);
             for (i, store) in view.ephemeris.iter_mut().enumerate() {
                 let need = view.ephemeris_interpolator.span(store.step(), start, end);
@@ -1384,7 +1599,7 @@ impl PrecomputeTable {
                     }) {
                         *store = owned;
                     }
-                    taken_ephemeris.push((i, need));
+                    checkout.ephemeris.push((i, need));
                 }
             }
             if let Some((store, interp)) = view.rotation.as_mut() {
@@ -1394,7 +1609,7 @@ impl PrecomputeTable {
                     if let Some(owned) = take_store(&mut stores.rotation, |s| s.step() == step) {
                         *store = owned;
                     }
-                    taken_rotation = Some(need);
+                    checkout.rotation = Some(need);
                 }
             }
             if let (Some(store), Some((first, last))) = (view.space_weather.as_mut(), days)
@@ -1403,65 +1618,33 @@ impl PrecomputeTable {
                 if let Some(owned) = stores.space_weather.take() {
                     *store = owned;
                 }
-                taken_space_weather = Some((first, last));
+                checkout.space_weather = Some((first, last));
             }
-            view
-        };
-
-        if taken_ephemeris.is_empty() && taken_rotation.is_none() && taken_space_weather.is_none() {
-            return Ok(view);
+            checkout.view = Some(view);
         }
 
         let mut error = None;
-        for &(i, need) in &taken_ephemeris {
-            if let Err(e) = Arc::make_mut(&mut view.ephemeris[i]).ensure(need) {
-                error = Some(e);
-                break;
+        if let Some(view) = checkout.view.as_mut() {
+            for &(i, need) in &checkout.ephemeris {
+                if let Err(e) = Arc::make_mut(&mut view.ephemeris[i]).ensure(need) {
+                    error = Some(e);
+                    break;
+                }
             }
-        }
-        if error.is_none() {
-            if let (Some(need), Some((store, _))) = (taken_rotation, view.rotation.as_mut()) {
-                Arc::make_mut(store).ensure(need);
-            }
-            if let (Some((first, last)), Some(store)) =
-                (taken_space_weather, view.space_weather.as_mut())
-            {
-                Arc::make_mut(store).ensure(first, last);
+            if error.is_none() {
+                if let (Some(need), Some((store, _))) = (checkout.rotation, view.rotation.as_mut())
+                {
+                    Arc::make_mut(store).ensure(need);
+                }
+                if let (Some((first, last)), Some(store)) =
+                    (checkout.space_weather, view.space_weather.as_mut())
+                {
+                    Arc::make_mut(store).ensure(first, last);
+                }
             }
         }
 
-        let mut stores = self.inner.lock().unwrap();
-        for (i, need) in taken_ephemeris {
-            let store = &mut view.ephemeris[i];
-            let (query, step, derivatives) =
-                (store.query().clone(), store.step(), store.derivatives());
-            reinstall_store(
-                &mut stores.ephemeris,
-                store,
-                |s| s.has_key(&query, step, derivatives),
-                |current, ours| current.holds(need) && current.contains(ours),
-            );
-        }
-        if let (Some(need), Some((store, _))) = (taken_rotation, view.rotation.as_mut()) {
-            let step = store.step();
-            reinstall_store(
-                &mut stores.rotation,
-                store,
-                |s| s.step() == step,
-                |current, ours| current.holds(need) && current.contains(ours),
-            );
-        }
-        if let (Some((first, last)), Some(store)) =
-            (taken_space_weather, view.space_weather.as_mut())
-        {
-            match &stores.space_weather {
-                Some(current) if current.holds(first, last) && current.contains(store) => {
-                    *store = Arc::clone(current)
-                }
-                _ => stores.space_weather = Some(Arc::clone(store)),
-            }
-        }
-        drop(stores);
+        let view = checkout.finish();
         match error {
             Some(e) => Err(e),
             None => Ok(view),
@@ -1478,14 +1661,25 @@ impl PrecomputeTable {
     /// - `PrecomputeView`: View sharing the table's current stores; empty stores are inserted
     ///   for needs the table has no store for
     pub(crate) fn snapshot(&self, needs: &PrecomputeNeeds) -> PrecomputeView {
-        self.inner.lock().unwrap().snapshot(needs)
+        self.stores().snapshot(needs)
+    }
+
+    /// Lock the stores.
+    ///
+    /// A panic never leaves the stores half-updated while the lock is held,
+    /// so a poisoned lock is recovered rather than propagated.
+    ///
+    /// # Returns
+    /// - `MutexGuard<TableStores>`: Guard on the table's stores
+    fn stores(&self) -> MutexGuard<'_, TableStores> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Number of rotation and ephemeris stores, and whether a space-weather
     /// store is present.
     #[cfg(test)]
     pub(crate) fn store_counts(&self) -> (usize, usize, bool) {
-        let stores = self.inner.lock().unwrap();
+        let stores = self.stores();
         (
             stores.rotation.len(),
             stores.ephemeris.len(),
@@ -1496,7 +1690,7 @@ impl PrecomputeTable {
 
 impl fmt::Debug for PrecomputeTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let stores = self.inner.lock().unwrap();
+        let stores = self.stores();
         f.debug_struct("PrecomputeTable")
             .field("rotation_stores", &stores.rotation.len())
             .field("ephemeris_stores", &stores.ephemeris.len())
@@ -1601,6 +1795,15 @@ impl PrecomputeView {
     ///   space weather through a store
     pub(crate) fn space_weather(&self) -> Option<&SpaceWeatherStore> {
         self.space_weather.as_deref()
+    }
+
+    /// Lineage of the frame-rotation store.
+    ///
+    /// # Returns
+    /// - `Option<u64>`: [`RotationStore::lineage`] of the store, or `None` when the view has no
+    ///   frame-rotation store
+    pub(crate) fn rotation_lineage(&self) -> Option<u64> {
+        self.rotation.as_ref().map(|(store, _)| store.lineage())
     }
 
     /// Frame-rotation store.
@@ -1714,17 +1917,6 @@ impl SpaceWeatherStore {
     /// - `bool`: `true` when no day in `first..=last` is missing
     pub(crate) fn holds(&self, first: i64, last: i64) -> bool {
         (first..=last).all(|day| self.days.contains_key(&day))
-    }
-
-    /// Whether the store holds every day another store holds.
-    ///
-    /// # Arguments
-    /// - `other`: Store to compare with
-    ///
-    /// # Returns
-    /// - `bool`: `true` when `other` holds no day this store lacks
-    pub(crate) fn contains(&self, other: &SpaceWeatherStore) -> bool {
-        other.days.keys().all(|day| self.days.contains_key(day))
     }
 
     /// Read the global provider for every day in a range not yet stored.
@@ -2965,39 +3157,104 @@ mod tests {
         assert!(again.covers_span(t0, t0 + 3600.0));
     }
 
+    /// Rotation store on the 600 s grid holding nodes `k_min..=k_max`.
+    fn rotation_store_over(k_min: i64, k_max: i64) -> RotationStore {
+        let mut store = RotationStore::new(600.0);
+        store.ensure(NodeRange {
+            step: 600.0,
+            k_min,
+            k_max,
+        });
+        store
+    }
+
     #[test]
     #[parallel]
-    fn test_reinstall_store_keeps_wider_store() {
+    fn test_reinstall_store_merges_touching_stores() {
         setup_global_test_eop();
-        let t0 = grid_anchor() + 600.0 * 40000.0 + 300.0;
-        let need = NodeRange::bracketing(600.0, t0, t0 + 1200.0);
-        let wide_need = NodeRange::bracketing(600.0, t0 - 3000.0, t0 + 1200.0);
-        let mut narrow = RotationStore::new(600.0);
-        narrow.ensure(need);
-        let mut wide = RotationStore::new(600.0);
-        wide.ensure(wide_need);
-        let (narrow, wide) = (Arc::new(narrow), Arc::new(wide));
-        let keep = |current: &RotationStore, ours: &RotationStore| {
-            current.holds(need) && current.contains(ours)
+        let range = |k_min, k_max| NodeRange {
+            step: 600.0,
+            k_min,
+            k_max,
         };
+        let same = |s: &RotationStore| s.step() == 600.0;
+        let direct = rotation_store_over(0, 30);
+        let interp = GridInterpolator::new(InterpolationMethod::Linear);
 
-        let mut stores = vec![Arc::clone(&narrow)];
-        let mut ours = Arc::clone(&wide);
-        reinstall_store(&mut stores, &mut ours, |s| s.step() == 600.0, keep);
-        assert!(Arc::ptr_eq(&stores[0], &wide));
-        assert!(Arc::ptr_eq(&ours, &wide));
+        let mut extended = rotation_store_over(0, 10);
+        extended.ensure(range(0, 20));
+        let extended = Arc::new(extended);
+        let late = Arc::new(rotation_store_over(10, 30));
+        for (current, returning, need) in [
+            (&extended, &late, range(10, 30)),
+            (&late, &extended, range(0, 20)),
+        ] {
+            let mut stores = vec![Arc::clone(current)];
+            let mut ours = Arc::clone(returning);
+            reinstall_store(&mut stores, &mut ours, same, |s| s.holds(need));
+            assert_eq!(stores.len(), 1);
+            assert_eq!(stores[0].coverage(), Some(range(0, 30)));
+            assert!(Arc::ptr_eq(&stores[0], &ours));
+            for k in 0..30 {
+                let e = range(0, 30).epoch(k);
+                assert_eq!(
+                    stores[0].rotation(&interp, e).unwrap(),
+                    direct.rotation(&interp, e).unwrap()
+                );
+            }
+        }
 
+        let adjacent = Arc::new(rotation_store_over(21, 25));
+        let mut stores = vec![Arc::clone(&adjacent)];
+        let mut ours = Arc::clone(&extended);
+        reinstall_store(&mut stores, &mut ours, same, |s| s.holds(range(0, 20)));
+        assert_eq!(stores[0].coverage(), Some(range(0, 25)));
+
+        let wide = Arc::new(rotation_store_over(0, 30));
+        let narrow = Arc::new(rotation_store_over(5, 8));
         let mut stores = vec![Arc::clone(&wide)];
         let mut ours = Arc::clone(&narrow);
-        reinstall_store(&mut stores, &mut ours, |s| s.step() == 600.0, keep);
+        reinstall_store(&mut stores, &mut ours, same, |s| s.holds(range(5, 8)));
         assert!(Arc::ptr_eq(&stores[0], &wide));
         assert!(Arc::ptr_eq(&ours, &wide));
+        let mut stores = vec![Arc::clone(&narrow)];
+        let mut ours = Arc::clone(&wide);
+        reinstall_store(&mut stores, &mut ours, same, |s| s.holds(range(0, 30)));
+        assert!(Arc::ptr_eq(&stores[0], &wide));
+
+        let far = Arc::new(rotation_store_over(40, 45));
+        let mut stores = vec![Arc::clone(&narrow)];
+        let mut ours = Arc::clone(&far);
+        reinstall_store(&mut stores, &mut ours, same, |s| s.holds(range(40, 45)));
+        assert!(Arc::ptr_eq(&stores[0], &far));
+        let mut stores = vec![Arc::clone(&narrow)];
+        let mut ours = Arc::clone(&far);
+        reinstall_store(&mut stores, &mut ours, same, |s| s.holds(range(5, 8)));
+        assert!(Arc::ptr_eq(&stores[0], &narrow));
+        assert!(Arc::ptr_eq(&ours, &narrow));
 
         let mut stores = Vec::new();
         let mut ours = Arc::clone(&narrow);
-        reinstall_store(&mut stores, &mut ours, |s| s.step() == 600.0, keep);
+        reinstall_store(&mut stores, &mut ours, same, |s| s.holds(range(5, 8)));
         assert_eq!(stores.len(), 1);
         assert!(Arc::ptr_eq(&stores[0], &narrow));
+    }
+
+    #[test]
+    #[parallel]
+    fn test_resolve_store_space_weather_union() {
+        setup_global_test_space_weather();
+        let mut early = SpaceWeatherStore::new();
+        early.ensure(60381, 60383);
+        let mut late = SpaceWeatherStore::new();
+        late.ensure(60390, 60392);
+        let current = Arc::new(early);
+        let mut ours = Arc::new(late);
+        let kept = resolve_store(&current, &mut ours, |s| s.holds(60390, 60392));
+        assert!(kept.holds(60381, 60383));
+        assert!(kept.holds(60390, 60392));
+        assert!(!kept.holds(60384, 60389));
+        assert_eq!(kept.day(60381), current.day(60381));
     }
 
     #[test]

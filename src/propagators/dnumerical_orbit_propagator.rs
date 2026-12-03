@@ -10,7 +10,7 @@
  */
 
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nalgebra::{DMatrix, DVector, Vector3, Vector6};
 
@@ -165,9 +165,17 @@ const ROTATION_CACHE_CAPACITY: usize = 30;
 /// differs in the last bit (e.g. an adaptive integrator retrying with a
 /// perturbed `dt`) just misses and recomputes — correctness is preserved
 /// either way.
+///
+/// Entries are valid only for the frame-rotation store they were read from.
+/// The cache is emptied whenever the precomputed view supplies a store of a
+/// different [`RotationStore::lineage`](crate::propagators::precomputed_inputs::RotationStore::lineage),
+/// for example after its table was cleared and refilled from changed EOP data.
 struct RotationCache {
     /// LRU map from `t.to_bits()` to the rotation at the corresponding epoch.
     entries: lru::LruCache<u64, SMatrix3>,
+    /// Lineage of the frame-rotation store the entries were read with, or
+    /// `None` when no store was supplied.
+    lineage: Option<u64>,
     /// Central body the propagator integrates about. Selects which
     /// inertial→body-fixed rotation chain to compute on a miss. Captured at
     /// cache creation and fixed for the propagator's lifetime.
@@ -182,6 +190,7 @@ impl RotationCache {
     fn new(central_body: CentralBody, model: FrameTransformationModel) -> Self {
         Self {
             entries: lru::LruCache::new(NonZeroUsize::new(ROTATION_CACHE_CAPACITY).unwrap()),
+            lineage: None,
             central_body,
             model,
         }
@@ -191,13 +200,19 @@ impl RotationCache {
     /// `epoch` is the absolute time corresponding to `t` (passed in by the
     /// caller since the rotation chain operates on `Epoch`). On a miss the
     /// rotation comes from `table` when it holds one for `epoch`, and from
-    /// the full rotation chain otherwise.
+    /// the full rotation chain otherwise. The cache is emptied first when
+    /// `table` supplies a rotation store of another lineage than the entries.
     fn get_or_compute(
         &mut self,
         t: f64,
         epoch: Epoch,
         table: Option<&PrecomputeView>,
     ) -> Result<SMatrix3, BraheError> {
+        let lineage = table.and_then(PrecomputeView::rotation_lineage);
+        if lineage != self.lineage {
+            self.entries.clear();
+            self.lineage = lineage;
+        }
         if let Some(r) = self.entries.get(&t.to_bits()) {
             return Ok(*r);
         }
@@ -323,9 +338,9 @@ impl PrecomputeHandle {
     /// Build a view over the span between two epochs from the table and store it.
     ///
     /// The current view is released first, so a store no other view holds is
-    /// extended in place. On error the stored view is the table's current
-    /// snapshot, which holds every node the released view held unless the
-    /// table was cleared.
+    /// extended in place. On error, and when node computation panics, the
+    /// stored view is the table's current snapshot, which holds every node the
+    /// released view held unless the table was cleared.
     ///
     /// # Arguments
     ///
@@ -343,16 +358,35 @@ impl PrecomputeHandle {
         let table = self.table();
         let released = std::mem::replace(&mut *self.view.lock().unwrap(), Arc::clone(&self.empty));
         drop(released);
-        match table.view(&self.needs, start, end) {
-            Ok(view) => {
-                let view = Arc::new(view);
-                *self.view.lock().unwrap() = Arc::clone(&view);
-                Ok(view)
-            }
-            Err(e) => {
-                *self.view.lock().unwrap() = Arc::new(table.snapshot(&self.needs));
-                Err(e)
-            }
+        let mut restore = RestoreSnapshot {
+            handle: self,
+            table: &table,
+            armed: true,
+        };
+        let view = Arc::new(table.view(&self.needs, start, end)?);
+        restore.armed = false;
+        *self.view.lock().unwrap() = Arc::clone(&view);
+        Ok(view)
+    }
+}
+
+/// Stores the table's current snapshot as a handle's view when dropped while
+/// armed, so a refresh that fails or unwinds never leaves the placeholder view.
+struct RestoreSnapshot<'a> {
+    handle: &'a PrecomputeHandle,
+    table: &'a PrecomputeTable,
+    armed: bool,
+}
+
+impl Drop for RestoreSnapshot<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let snapshot = Arc::new(self.table.snapshot(&self.handle.needs));
+            *self
+                .handle
+                .view
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = snapshot;
         }
     }
 }
@@ -16046,6 +16080,98 @@ mod tests {
         assert!(handle.view().covers_span(t0, t0 + 7200.0));
         prop.propagate_to(t0 + 7200.0).unwrap();
         assert_eq!(prop.current_epoch(), t0 + 7200.0);
+    }
+
+    /// Restores the test EOP provider when dropped.
+    struct RestoreTestEOP;
+
+    impl Drop for RestoreTestEOP {
+        fn drop(&mut self) {
+            setup_global_test_eop();
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_precompute_refresh_panic_keeps_stores() {
+        // With error extrapolation, rotation nodes past the last dX/dY entry
+        // panic in the frame transformation.
+        let _restore = RestoreTestEOP;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test_assets")
+            .join("finals.all.iau2000.txt");
+        crate::eop::set_global_eop_provider(
+            crate::eop::FileEOPProvider::from_file(
+                &path,
+                true,
+                crate::eop::EOPExtrapolation::Error,
+            )
+            .unwrap(),
+        );
+        let t0 = Epoch::from_mjd(
+            crate::eop::get_global_eop_mjd_last_dxdy() - 2.0,
+            TimeSystem::UTC,
+        );
+        let mut prop = DNumericalOrbitPropagator::new(
+            t0,
+            precompute_test_epoch_state().1,
+            precompute_rk4_30s(),
+            ForceModelConfig {
+                precompute: Some(precompute_rotation_only()),
+                ..ForceModelConfig::earth_gravity()
+            },
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let handle = Arc::clone(prop.precompute_handle().unwrap());
+        prop.ensure_precomputed(t0, t0 + 3600.0).unwrap();
+        let coverage = handle.view().rotation_coverage();
+        assert!(coverage.is_some());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prop.ensure_precomputed(t0, t0 + 5.0 * 86400.0)
+        }));
+        assert!(result.is_err());
+
+        let view = handle.view();
+        assert!(!Arc::ptr_eq(&view, &handle.empty));
+        assert!(view.covers_span(t0, t0 + 3600.0));
+        assert_eq!(view.rotation_coverage(), coverage);
+        let table = handle.table();
+        assert_eq!(table.store_counts(), (1, 0, false));
+        let again = table.view(handle.needs(), t0, t0 + 3600.0).unwrap();
+        assert_eq!(again.rotation_coverage(), coverage);
+    }
+
+    #[test]
+    #[serial]
+    fn test_precompute_clear_reinitialize_matches_fresh() {
+        setup_global_test_eop();
+        let _restore = RestoreTestEOP;
+        let (t0, x0) = precompute_test_epoch_state();
+        let target = t0 + 120.0;
+        let mut prop = precompute_prop(precompute_rk4_30s(), Some(precompute_rotation_only()));
+        prop.propagate_to(target).unwrap();
+        let first = prop.current_state();
+
+        crate::eop::set_global_eop_provider(crate::eop::StaticEOPProvider::from_zero());
+        prop.precompute_handle().unwrap().table().clear();
+        prop.reinitialize(t0, x0, None);
+        prop.propagate_to(target).unwrap();
+
+        let mut fresh = precompute_prop(precompute_rk4_30s(), Some(precompute_rotation_only()));
+        fresh.propagate_to(target).unwrap();
+        assert_ne!(first, fresh.current_state());
+        for (a, b) in prop
+            .current_state()
+            .iter()
+            .zip(fresh.current_state().iter())
+        {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 
     #[test]

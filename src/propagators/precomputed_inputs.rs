@@ -1758,7 +1758,6 @@ impl PrecomputeTable {
     ///
     /// # Returns
     /// - `bool`: `true` when `other` is a clone of this table
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn ptr_eq(&self, other: &PrecomputeTable) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }

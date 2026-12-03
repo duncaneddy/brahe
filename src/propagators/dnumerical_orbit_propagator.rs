@@ -42,7 +42,8 @@ use crate::orbit_dynamics::{
 };
 use crate::propagators::force_model_config::{EphemerisSource, PermanentTideConfig};
 use crate::propagators::precomputed_inputs::{
-    ChannelRole, PrecomputeKey, PrecomputedInputs, TabulatedSpaceWeather, resolve_sun_moon_eci,
+    ChannelRole, PrecomputeNeeds, PrecomputeTable, PrecomputeView, TabulatedSpaceWeather,
+    resolve_sun_moon_eci,
 };
 use crate::propagators::tide_field::TideField;
 use crate::propagators::{
@@ -195,7 +196,7 @@ impl RotationCache {
         &mut self,
         t: f64,
         epoch: Epoch,
-        table: Option<&PrecomputedInputs>,
+        table: Option<&PrecomputeView>,
     ) -> Result<SMatrix3, BraheError> {
         if let Some(r) = self.entries.get(&t.to_bits()) {
             return Ok(*r);
@@ -226,6 +227,100 @@ impl RotationCache {
         };
         self.entries.put(t.to_bits(), r);
         Ok(r)
+    }
+}
+
+// =============================================================================
+// Precomputed-input handle
+// =============================================================================
+
+/// Precomputed-input state a propagator shares with its dynamics closure.
+///
+/// Holds the [`PrecomputeTable`] the propagator reads, the inputs its force
+/// model needs, and the current [`PrecomputeView`] snapshot. Neither mutex is
+/// held while table nodes are computed: [`PrecomputeHandle::refresh`] clones
+/// the table out of its mutex, builds a new view, and only then stores it.
+pub(crate) struct PrecomputeHandle {
+    table: Mutex<PrecomputeTable>,
+    needs: PrecomputeNeeds,
+    view: Mutex<Arc<PrecomputeView>>,
+}
+
+impl PrecomputeHandle {
+    /// Create a handle on a private, empty table.
+    ///
+    /// # Arguments
+    ///
+    /// * `needs` - Inputs the force model reads
+    ///
+    /// # Returns
+    ///
+    /// Handle whose view covers no epoch.
+    fn new(needs: PrecomputeNeeds) -> Self {
+        Self {
+            table: Mutex::new(PrecomputeTable::new()),
+            view: Mutex::new(Arc::new(PrecomputeView::empty(&needs))),
+            needs,
+        }
+    }
+
+    /// Inputs the force model reads.
+    ///
+    /// # Returns
+    ///
+    /// The handle's needs.
+    pub(crate) fn needs(&self) -> &PrecomputeNeeds {
+        &self.needs
+    }
+
+    /// The table the handle reads.
+    ///
+    /// # Returns
+    ///
+    /// A clone sharing the table's stores.
+    pub(crate) fn table(&self) -> PrecomputeTable {
+        self.table.lock().unwrap().clone()
+    }
+
+    /// Read a different table from the next refresh on.
+    ///
+    /// The current view is kept until then.
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - Table to read
+    pub(crate) fn set_table(&self, table: PrecomputeTable) {
+        *self.table.lock().unwrap() = table;
+    }
+
+    /// The current view.
+    ///
+    /// # Returns
+    ///
+    /// The snapshot the last refresh stored.
+    pub(crate) fn view(&self) -> Arc<PrecomputeView> {
+        Arc::clone(&self.view.lock().unwrap())
+    }
+
+    /// Build a view over the span between two epochs from the table and store it.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - One end of the span
+    /// * `end` - The other end of the span
+    ///
+    /// # Returns
+    ///
+    /// The new view, or the error raised while evaluating a table node.
+    pub(crate) fn refresh(
+        &self,
+        start: Epoch,
+        end: Epoch,
+    ) -> Result<Arc<PrecomputeView>, BraheError> {
+        let table = self.table();
+        let view = Arc::new(table.view(&self.needs, start, end)?);
+        *self.view.lock().unwrap() = Arc::clone(&view);
+        Ok(view)
     }
 }
 
@@ -420,13 +515,9 @@ pub struct DNumericalOrbitPropagator {
     shared_dynamics: SharedDynamics,
 
     // ===== Precomputed Inputs =====
-    /// Handle on the precomputed-input bundle, shared with the dynamics
-    /// closure. Created at construction when the force model has a
-    /// [`PrecomputeKey`]; the handle itself never changes, only the bundle it
-    /// holds, and every bundle it holds carries that key.
-    precomputed: Option<Arc<Mutex<Arc<PrecomputedInputs>>>>,
-    /// Central-body rotation cache, shared with the dynamics closure.
-    rotation_cache: Arc<Mutex<RotationCache>>,
+    /// Precomputed-input handle, shared with the dynamics closure. Created at
+    /// construction when the force model has [`PrecomputeNeeds`].
+    precompute: Option<Arc<PrecomputeHandle>>,
 
     // ===== Event Detection =====
     /// Event detectors for monitoring propagation
@@ -1042,8 +1133,8 @@ impl DNumericalOrbitPropagator {
         // Jacobian and sensitivity providers, which may drive it from
         // multiple threads. Lock acquisition on this uncontended Mutex is
         // ~10 ns; the rotation work it saves dwarfs that.
-        let precomputed = PrecomputeKey::from_force_config(&force_config)
-            .map(|key| Arc::new(Mutex::new(Arc::new(PrecomputedInputs::new(&key)))));
+        let precompute = PrecomputeNeeds::from_force_config(&force_config)
+            .map(|needs| Arc::new(PrecomputeHandle::new(needs)));
         let rotation_cache = Arc::new(Mutex::new(RotationCache::new(
             force_config.central_body.clone(),
             force_config.frame_transform.clone(),
@@ -1058,8 +1149,8 @@ impl DNumericalOrbitPropagator {
             gravity_model.clone(),
             tides,
             third_body_gravity_models,
-            precomputed.clone(),
-            Arc::clone(&rotation_cache),
+            precompute.clone(),
+            rotation_cache,
         );
 
         // Wrap for main integrator
@@ -1223,8 +1314,7 @@ impl DNumericalOrbitPropagator {
             covariance_interpolation_method: CovarianceInterpolationMethod::TwoWasserstein,
             store_accelerations: propagation_config.store_accelerations,
             shared_dynamics,
-            precomputed,
-            rotation_cache,
+            precompute,
             event_detectors: Vec::new(),
             event_log: Vec::new(),
             terminated: false,
@@ -1742,11 +1832,11 @@ impl DNumericalOrbitPropagator {
     /// This ensures that all three use the exact same dynamics, including
     /// any `additional_dynamics` that were provided.
     ///
-    /// `precomputed` is the propagator's precomputed-input handle. When
-    /// present, each evaluation extends the bundle (copy on write) if it does
-    /// not bracket the evaluation epoch, then reads the central-body rotation
-    /// from it through `rotation_cache` and the tabulated ephemerides through
-    /// `compute_dynamics`.
+    /// `precompute` is the propagator's precomputed-input handle. When
+    /// present, each evaluation refreshes the handle's view over the
+    /// evaluation epoch if the view does not cover it, then reads the
+    /// central-body rotation from the view through `rotation_cache` and the
+    /// tabulated ephemerides through `compute_dynamics`.
     #[allow(clippy::too_many_arguments)]
     fn build_shared_dynamics(
         epoch_initial: Epoch,
@@ -1756,7 +1846,7 @@ impl DNumericalOrbitPropagator {
         gravity_model: Option<Arc<GravityModel>>,
         tides: Option<TideInputs>,
         third_body_gravity_models: Vec<Option<Arc<GravityModel>>>,
-        precomputed: Option<Arc<Mutex<Arc<PrecomputedInputs>>>>,
+        precompute: Option<Arc<PrecomputeHandle>>,
         rotation_cache: Arc<Mutex<RotationCache>>,
     ) -> SharedDynamics {
         // Rotation caches for bodies that carry a body-fixed force model but
@@ -1801,13 +1891,14 @@ impl DNumericalOrbitPropagator {
                   params_opt: Option<&DVector<f64>>|
                   -> Result<DVector<f64>, BraheError> {
                 let epoch = epoch_initial + t;
-                let inputs = match &precomputed {
+                let inputs = match &precompute {
                     Some(handle) => {
-                        let mut inner = handle.lock().unwrap();
-                        if !inner.covers(epoch) {
-                            Arc::make_mut(&mut inner).ensure(epoch, epoch)?;
-                        }
-                        Some(Arc::clone(&inner))
+                        let view = handle.view();
+                        Some(if view.covers(epoch) {
+                            view
+                        } else {
+                            handle.refresh(epoch, epoch)?
+                        })
                     }
                     None => None,
                 };
@@ -1996,10 +2087,10 @@ impl DNumericalOrbitPropagator {
     /// Computes the state derivative for given time, state, and parameters.
     /// This is the actual force model evaluation logic.
     ///
-    /// When `precomputed` holds an ephemeris channel for a force-model site,
-    /// that site uses the channel's interpolated value; every other site
-    /// queries its ephemeris directly. When `precomputed` holds a space-weather
-    /// store, NRLMSISE-00 drag reads space weather through it.
+    /// When `precomputed` maps a force-model site to an ephemeris store, that
+    /// site uses the store's interpolated value; every other site queries its
+    /// ephemeris directly. When `precomputed` holds a space-weather store,
+    /// NRLMSISE-00 drag reads space weather through it.
     #[allow(clippy::too_many_arguments)]
     fn compute_dynamics(
         t: f64,
@@ -2012,7 +2103,7 @@ impl DNumericalOrbitPropagator {
         third_body_gravity_models: &[Option<Arc<GravityModel>>],
         r_i2b: SMatrix3,
         attributed_caches: &[(i32, Arc<Mutex<RotationCache>>)],
-        precomputed: Option<&PrecomputedInputs>,
+        precomputed: Option<&PrecomputeView>,
     ) -> Result<Vector6<f64>, BraheError> {
         // Convert relative time to absolute Epoch
         let epoch = epoch_initial + t;
@@ -2679,9 +2770,10 @@ impl DNumericalOrbitPropagator {
 
     /// Extend the precomputed inputs over the span between two epochs.
     ///
-    /// Does nothing when the propagator has no precomputed inputs or the held
-    /// bundle already covers the span. Otherwise the bundle is copied first if
-    /// another propagator shares it, then extended.
+    /// Does nothing when the propagator has no precomputed inputs. Otherwise
+    /// the propagator's table is always consulted, even when the current view
+    /// covers the span, so nodes another propagator added and stores dropped
+    /// by clearing the table are picked up, and the view is refreshed.
     ///
     /// # Arguments
     ///
@@ -2690,18 +2782,15 @@ impl DNumericalOrbitPropagator {
     ///
     /// # Returns
     ///
-    /// `Ok(())` once the bundle covers the span, or the error raised while
+    /// `Ok(())` once the view covers the span, or the error raised while
     /// evaluating a table node.
     pub(crate) fn ensure_precomputed(
         &mut self,
         start: Epoch,
         end: Epoch,
     ) -> Result<(), BraheError> {
-        if let Some(handle) = &self.precomputed {
-            let mut inner = handle.lock().unwrap();
-            if !inner.covers_span(start, end) {
-                Arc::make_mut(&mut inner).ensure(start, end)?;
-            }
+        if let Some(handle) = &self.precompute {
+            handle.refresh(start, end)?;
         }
         Ok(())
     }
@@ -3267,83 +3356,14 @@ impl DNumericalOrbitPropagator {
         }
     }
 
-    /// Identity of the precomputed force-model inputs this propagator uses.
-    ///
-    /// A propagator stopped by a terminal event does not propagate further, so
-    /// it returns `None` until its termination is reset. Grouping by key (see
-    /// [`share_precomputed_inputs`](crate::propagators::functions::share_precomputed_inputs))
-    /// then neither widens a shared span to its epoch nor attaches a shared
-    /// bundle to it.
+    /// The precomputed-input handle the propagator shares with its dynamics.
     ///
     /// # Returns
     ///
-    /// `Some(key)` when the force model uses precomputed inputs and the
-    /// propagator is not terminated, `None` otherwise.
-    pub(crate) fn precompute_key(&self) -> Option<PrecomputeKey> {
-        if self.terminated {
-            return None;
-        }
-        self.precomputed
-            .as_ref()
-            .map(|handle| handle.lock().unwrap().key().clone())
-    }
-
-    /// The precomputed-input bundle the propagator currently holds.
-    ///
-    /// # Returns
-    ///
-    /// `Some(bundle)` when the force model uses precomputed inputs, `None`
+    /// `Some(handle)` when the force model uses precomputed inputs, `None`
     /// otherwise.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// let bundle = prop.precomputed_inputs().unwrap();
-    /// assert!(bundle.covers(prop.current_epoch()));
-    /// ```
-    pub(crate) fn precomputed_inputs(&self) -> Option<Arc<PrecomputedInputs>> {
-        self.precomputed
-            .as_ref()
-            .map(|h| Arc::clone(&h.lock().unwrap()))
-    }
-
-    /// Replace the precomputed-input bundle with one shared from elsewhere.
-    ///
-    /// The rotation cache is cleared so later evaluations read the new bundle.
-    /// The tidal Sun/Moon cache holds only directly evaluated positions, which
-    /// do not depend on the bundle, so it is kept.
-    ///
-    /// # Arguments
-    ///
-    /// * `inputs` - Bundle to use; its key must equal this propagator's key
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` when the bundle is attached, or an error when the propagator has
-    /// no precomputed inputs or the bundle's key differs from its own.
-    pub(crate) fn attach_precomputed(
-        &mut self,
-        inputs: Arc<PrecomputedInputs>,
-    ) -> Result<(), BraheError> {
-        let Some(handle) = &self.precomputed else {
-            return Err(BraheError::PropagatorError(
-                "cannot attach precomputed inputs to a propagator without precomputed inputs"
-                    .to_string(),
-            ));
-        };
-        {
-            let mut inner = handle.lock().unwrap();
-            if inputs.key() != inner.key() {
-                return Err(BraheError::PropagatorError(format!(
-                    "precomputed inputs key {:?} does not match propagator key {:?}",
-                    inputs.key(),
-                    inner.key()
-                )));
-            }
-            *inner = inputs;
-        }
-        self.rotation_cache.lock().unwrap().entries.clear();
-        Ok(())
+    pub(crate) fn precompute_handle(&self) -> Option<&Arc<PrecomputeHandle>> {
+        self.precompute.as_ref()
     }
 }
 
@@ -3941,14 +3961,6 @@ impl DNumericalOrbitPropagator {
     pub(crate) fn gravity_model_ref(&self) -> Option<&GravityModel> {
         self.gravity_model.as_deref()
     }
-
-    /// Number of frame-rotation nodes computed by the current bundle, or 0
-    /// when the propagator has no precomputed inputs.
-    pub(crate) fn precomputed_nodes_computed(&self) -> usize {
-        self.precomputed
-            .as_ref()
-            .map_or(0, |h| h.lock().unwrap().rotation_nodes_computed())
-    }
 }
 
 // =============================================================================
@@ -4042,7 +4054,7 @@ mod tests {
         TidesConfiguration,
     };
     use crate::propagators::precomputed_inputs::SpaceWeatherStore;
-    use crate::propagators::precomputed_inputs::{NodeRange, PrecomputeKey};
+    use crate::propagators::precomputed_inputs::{NodeRange, PrecomputeNeeds};
     use crate::propagators::traits::DStatePropagator;
     use crate::propagators::{IntegratorMethod, PrecomputeConfig, VariationalConfig};
     use crate::time::TimeSystem;
@@ -15573,6 +15585,11 @@ mod tests {
         .unwrap()
     }
 
+    /// Current precomputed-input view of a propagator with precomputed inputs.
+    fn precompute_view(prop: &DNumericalOrbitPropagator) -> Arc<PrecomputeView> {
+        prop.precompute_handle().unwrap().view()
+    }
+
     fn position_difference(a: &DVector<f64>, b: &DVector<f64>) -> f64 {
         (a.rows(0, 3) - b.rows(0, 3)).norm()
     }
@@ -15709,7 +15726,7 @@ mod tests {
         let da = (a_on - a_off).norm();
         println!("initial acceleration on-vs-off difference: {da:.3e} m/s^2");
         assert!(da < 1e-12, "initial acceleration difference {da} m/s^2");
-        assert!(on.precomputed_nodes_computed() > 0);
+        assert!(precompute_view(&on).rotation_nodes_computed() > 0);
 
         let variational_config = NumericalPropagationConfig {
             variational: VariationalConfig {
@@ -15778,10 +15795,10 @@ mod tests {
             NumericalPropagationConfig::default(),
             Some(precompute_rotation_only()),
         );
-        assert_eq!(prop.precomputed_nodes_computed(), 0);
+        assert_eq!(precompute_view(&prop).rotation_nodes_computed(), 0);
         let t0 = prop.initial_epoch();
         prop.propagate_to(t0 + 300.0).unwrap();
-        let n = prop.precomputed_nodes_computed();
+        let n = precompute_view(&prop).rotation_nodes_computed();
         assert!(n > 0 && n <= 2, "computed {n} nodes");
     }
 
@@ -15796,13 +15813,9 @@ mod tests {
         for _ in 0..144 {
             prop.step_by(60.0).unwrap();
         }
-        let coverage = prop
-            .precomputed_inputs()
-            .unwrap()
-            .rotation_coverage()
-            .unwrap();
+        let coverage = precompute_view(&prop).rotation_coverage().unwrap();
         let len = (coverage.k_max - coverage.k_min + 1) as usize;
-        assert_eq!(prop.precomputed_nodes_computed(), len);
+        assert_eq!(precompute_view(&prop).rotation_nodes_computed(), len);
         let expected = NodeRange::bracketing(
             600.0,
             prop.initial_epoch(),
@@ -15823,7 +15836,7 @@ mod tests {
         prop.add_event_detector(Box::new(DTimeEvent::new(t0, "Stop").set_terminal()));
         prop.propagate_to(t0 + 86400.0).unwrap();
         assert!(prop.terminated());
-        assert_eq!(prop.precomputed_nodes_computed(), 0);
+        assert_eq!(precompute_view(&prop).rotation_nodes_computed(), 0);
     }
 
     #[test]
@@ -15839,36 +15852,50 @@ mod tests {
         prop.step_by(3600.0).unwrap();
         assert!(prop.terminated());
         assert_eq!(prop.current_epoch(), t0);
-        assert_eq!(prop.precomputed_nodes_computed(), 0);
+        assert_eq!(precompute_view(&prop).rotation_nodes_computed(), 0);
     }
 
     #[test]
     #[parallel]
-    fn test_precompute_shared_bundle_copy_on_write() {
+    fn test_precompute_handle_refresh_copy_on_write() {
         setup_global_test_eop();
         let pre = Some(precompute_rotation_only());
         let mut first = precompute_prop(NumericalPropagationConfig::default(), pre);
         let mut second = precompute_prop(NumericalPropagationConfig::default(), pre);
         let t0 = first.initial_epoch();
+        let table = first.precompute_handle().unwrap().table();
+        second.precompute_handle().unwrap().set_table(table.clone());
 
         first.ensure_precomputed(t0, t0 + 3600.0).unwrap();
-        let shared = first.precomputed_inputs().unwrap();
-        second.attach_precomputed(Arc::clone(&shared)).unwrap();
-        assert!(Arc::ptr_eq(&second.precomputed_inputs().unwrap(), &shared));
+        let shared = Arc::clone(precompute_view(&first).rotation_store().unwrap());
+        let computed = shared.nodes_computed;
+        second.ensure_precomputed(t0, t0 + 3600.0).unwrap();
+        assert!(Arc::ptr_eq(
+            precompute_view(&second).rotation_store().unwrap(),
+            &shared
+        ));
+        assert_eq!(precompute_view(&second).rotation_nodes_computed(), computed);
 
         first.propagate_to(t0 + 1800.0).unwrap();
         assert!(
-            Arc::ptr_eq(&first.precomputed_inputs().unwrap(), &shared),
-            "a covered span must not copy the shared bundle"
+            Arc::ptr_eq(precompute_view(&first).rotation_store().unwrap(), &shared),
+            "a covered span must not replace the shared store"
         );
 
         second.propagate_to(t0 + 86400.0).unwrap();
-        assert!(!Arc::ptr_eq(&second.precomputed_inputs().unwrap(), &shared));
-        assert!(Arc::ptr_eq(&first.precomputed_inputs().unwrap(), &shared));
+        let extended = Arc::clone(precompute_view(&second).rotation_store().unwrap());
+        assert!(!Arc::ptr_eq(&extended, &shared));
+        assert!(Arc::ptr_eq(
+            precompute_view(&first).rotation_store().unwrap(),
+            &shared
+        ));
         assert_eq!(
-            shared.rotation_coverage(),
+            shared.coverage(),
             Some(NodeRange::bracketing(600.0, t0, t0 + 3600.0))
         );
+        let needs = first.precompute_handle().unwrap().needs().clone();
+        let current = table.view(&needs, t0, t0 + 3600.0).unwrap();
+        assert!(Arc::ptr_eq(current.rotation_store().unwrap(), &extended));
 
         let mut other_step = precompute_prop(
             NumericalPropagationConfig::default(),
@@ -15877,15 +15904,24 @@ mod tests {
                 ..precompute_rotation_only()
             }),
         );
-        assert!(other_step.attach_precomputed(Arc::clone(&shared)).is_err());
+        other_step
+            .precompute_handle()
+            .unwrap()
+            .set_table(table.clone());
+        other_step.ensure_precomputed(t0, t0 + 3600.0).unwrap();
+        assert_eq!(table.store_counts(), (2, 0, false));
+        assert!(!Arc::ptr_eq(
+            precompute_view(&other_step).rotation_store().unwrap(),
+            &extended
+        ));
 
-        let mut without = precompute_prop(NumericalPropagationConfig::default(), None);
-        assert!(without.attach_precomputed(shared).is_err());
+        let without = precompute_prop(NumericalPropagationConfig::default(), None);
+        assert!(without.precompute_handle().is_none());
     }
 
     #[test]
     #[parallel]
-    fn test_precompute_key_none_for_non_earth_or_era_only() {
+    fn test_precompute_needs_none_for_non_earth_or_era_only() {
         setup_global_test_eop();
         let pre = Some(precompute_rotation_only());
         let moon = ForceModelConfig {
@@ -15900,16 +15936,16 @@ mod tests {
                 None,
             )
         };
-        assert_eq!(PrecomputeKey::from_force_config(&moon), None);
+        assert_eq!(PrecomputeNeeds::from_force_config(&moon), None);
 
         let era_config = |precompute: Option<PrecomputeConfig>| ForceModelConfig {
             frame_transform: FrameTransformationModel::EarthRotationOnly,
             precompute,
             ..ForceModelConfig::earth_gravity()
         };
-        assert_eq!(PrecomputeKey::from_force_config(&era_config(pre)), None);
+        assert_eq!(PrecomputeNeeds::from_force_config(&era_config(pre)), None);
         assert!(
-            PrecomputeKey::from_force_config(&ForceModelConfig {
+            PrecomputeNeeds::from_force_config(&ForceModelConfig {
                 precompute: pre,
                 ..ForceModelConfig::earth_gravity()
             })
@@ -15930,7 +15966,7 @@ mod tests {
             )
             .unwrap();
             prop.propagate_to(epoch + 21600.0).unwrap();
-            assert_eq!(prop.precomputed_nodes_computed(), 0);
+            assert!(prop.precompute_handle().is_none());
             prop.current_state()
         };
         assert_eq!(run(pre), run(None));
@@ -16202,9 +16238,7 @@ mod tests {
             let on = run(Some(precompute_ephemeris_only()));
             let off = run(None);
 
-            let tabulated = on
-                .precomputed_inputs()
-                .unwrap()
+            let tabulated = precompute_view(&on)
                 .ephemeris(&ChannelRole::ThirdBody(0), epoch + 1800.0)
                 .unwrap();
             assert_eq!(&tabulated[..3], &[20000.0e3, 0.0, 0.0]);
@@ -16238,7 +16272,7 @@ mod tests {
             ..ForceModelConfig::earth_gravity()
         };
         assert_eq!(
-            PrecomputeKey::from_force_config(&ForceModelConfig {
+            PrecomputeNeeds::from_force_config(&ForceModelConfig {
                 precompute: Some(precompute_ephemeris_only()),
                 ..force_config.clone()
             }),
@@ -16446,13 +16480,13 @@ mod tests {
             None,
         )
         .unwrap();
-        let store = prop.precomputed_inputs().unwrap();
+        let store = precompute_view(&prop);
         let (first, last) = SpaceWeatherStore::day_range(epoch, epoch + 3600.0);
         assert!(!store.space_weather().unwrap().holds(first, first));
         assert!(!store.space_weather().unwrap().holds(last, last));
 
         prop.propagate_to(epoch + 3600.0).unwrap();
-        let store = prop.precomputed_inputs().unwrap();
+        let store = precompute_view(&prop);
         let sw = store.space_weather().unwrap();
         assert!(sw.holds(first, last));
         assert!(!sw.holds(first - 1, first - 1));

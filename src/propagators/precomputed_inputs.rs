@@ -9,6 +9,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use nalgebra::{SVector, Vector3};
 use rayon::prelude::*;
@@ -1062,40 +1064,37 @@ impl EphemerisStore {
     }
 }
 
-/// Identity of a [`PrecomputedInputs`] bundle.
+/// Ordered ephemeris channels of a force model, each with the site it feeds.
+type EphemerisChannels = Vec<(ChannelRole, ChannelQuery)>;
+
+/// Precomputed inputs a force model reads.
 ///
-/// Two propagators whose force models produce equal keys can share one bundle.
-/// The key is derived from [`ForceModelConfig::precompute`] and the parts of the
-/// force model that decide which tables apply. A frame-rotation table applies
-/// only to an Earth central body with
-/// [`FrameTransformationModel::FullEarthRotation`]. An ephemeris table applies
-/// when the force model queries SPICE ephemerides; the key holds the ordered
-/// list of those queries together with the force-model site each one feeds, so
-/// force models querying the same bodies for different purposes get different
-/// keys. Each table's step and interpolation method are part of the key. A
-/// space-weather store applies when `cache_space_weather` is set and drag uses
-/// NRLMSISE-00.
+/// Derived from [`ForceModelConfig::precompute`] and the parts of the force
+/// model that decide which tables apply. A frame-rotation table applies only to
+/// an Earth central body with [`FrameTransformationModel::FullEarthRotation`].
+/// An ephemeris table applies when the force model queries SPICE ephemerides;
+/// the needs hold the ordered list of those queries together with the
+/// force-model site each one feeds. Each table's step and interpolation method
+/// are part of the needs. A space-weather store applies when
+/// `cache_space_weather` is set and drag uses NRLMSISE-00.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PrecomputeKey {
-    frame_rotation: Option<(f64, InterpolationMethod)>,
+pub(crate) struct PrecomputeNeeds {
+    rotation: Option<(f64, InterpolationMethod)>,
     ephemeris: Option<(f64, InterpolationMethod, EphemerisChannels)>,
     space_weather: bool,
 }
 
-/// Ordered ephemeris channels of a force model, each with the site it feeds.
-type EphemerisChannels = Vec<(ChannelRole, ChannelQuery)>;
-
-impl PrecomputeKey {
-    /// Key for the tables a force model uses.
+impl PrecomputeNeeds {
+    /// Precomputed inputs a force model reads.
     ///
     /// # Arguments
     /// - `cfg`: Force model configuration
     ///
     /// # Returns
-    /// - `Option<PrecomputeKey>`: `None` when `cfg.precompute` is `None` or no table applies
-    pub(crate) fn from_force_config(cfg: &ForceModelConfig) -> Option<PrecomputeKey> {
+    /// - `Option<PrecomputeNeeds>`: `None` when `cfg.precompute` is `None` or no table applies
+    pub(crate) fn from_force_config(cfg: &ForceModelConfig) -> Option<PrecomputeNeeds> {
         let pre = cfg.precompute.as_ref()?;
-        let frame_rotation = match (&cfg.central_body, &cfg.frame_transform) {
+        let rotation = match (&cfg.central_body, &cfg.frame_transform) {
             (CentralBody::Earth, FrameTransformationModel::FullEarthRotation) => pre
                 .frame_rotation_step
                 .map(|step| (step, pre.frame_rotation_interpolation)),
@@ -1106,76 +1105,301 @@ impl PrecomputeKey {
             (!channels.is_empty()).then_some((step, pre.ephemeris_interpolation, channels))
         });
         let space_weather = SpaceWeatherStore::applies(cfg);
-        if frame_rotation.is_none() && ephemeris.is_none() && !space_weather {
+        if rotation.is_none() && ephemeris.is_none() && !space_weather {
             return None;
         }
-        Some(PrecomputeKey {
-            frame_rotation,
+        Some(PrecomputeNeeds {
+            rotation,
             ephemeris,
             space_weather,
         })
     }
 }
 
-/// Precomputed time-only force-model inputs for a [`PrecomputeKey`].
+/// Stores of a [`PrecomputeTable`].
 ///
-/// Holds the frame-rotation store and one ephemeris store per channel on the
-/// absolute grid. A propagator extends the stores over each requested span
-/// before integrating and on demand when the dynamics are evaluated at an
-/// epoch outside them.
-/// Bundles are shared between propagators through `Arc` and copied on write
-/// when one extends them.
-#[derive(Debug, Clone)]
-pub(crate) struct PrecomputedInputs {
-    key: PrecomputeKey,
-    rotation: Option<(RotationStore, GridInterpolator)>,
-    ephemeris: Vec<EphemerisStore>,
-    ephemeris_interpolator: GridInterpolator,
-    space_weather: Option<SpaceWeatherStore>,
+/// Rotation stores are distinct by grid step and ephemeris stores by query,
+/// grid step and whether they hold derivatives. Each store sits behind its own
+/// `Arc` and is copied on write.
+#[derive(Default)]
+struct TableStores {
+    rotation: Vec<Arc<RotationStore>>,
+    ephemeris: Vec<Arc<EphemerisStore>>,
+    space_weather: Option<Arc<SpaceWeatherStore>>,
 }
 
-impl PrecomputedInputs {
-    /// Create a bundle with empty tables.
+impl TableStores {
+    /// Rotation store for a grid step, inserting an empty one when absent.
+    fn rotation_slot(&mut self, step: f64) -> &mut Arc<RotationStore> {
+        let i = match self.rotation.iter().position(|s| s.step() == step) {
+            Some(i) => i,
+            None => {
+                self.rotation.push(Arc::new(RotationStore::new(step)));
+                self.rotation.len() - 1
+            }
+        };
+        &mut self.rotation[i]
+    }
+
+    /// Ephemeris store for a query, grid step and derivative flag, inserting an
+    /// empty one when absent.
+    fn ephemeris_slot(
+        &mut self,
+        query: &ChannelQuery,
+        step: f64,
+        derivatives: bool,
+    ) -> &mut Arc<EphemerisStore> {
+        let i =
+            match self.ephemeris.iter().position(|s| {
+                s.query() == query && s.step() == step && s.derivatives() == derivatives
+            }) {
+                Some(i) => i,
+                None => {
+                    self.ephemeris.push(Arc::new(EphemerisStore::new(
+                        query.clone(),
+                        step,
+                        derivatives,
+                    )));
+                    self.ephemeris.len() - 1
+                }
+            };
+        &mut self.ephemeris[i]
+    }
+
+    /// Space-weather store, inserting an empty one when absent.
+    fn space_weather_slot(&mut self) -> &mut Arc<SpaceWeatherStore> {
+        self.space_weather
+            .get_or_insert_with(|| Arc::new(SpaceWeatherStore::new()))
+    }
+
+    /// View of the stores a force model reads, inserting empty stores for
+    /// those not yet present.
     ///
     /// # Arguments
-    /// - `key`: Tables to hold and their grid steps
+    /// - `needs`: Inputs the force model reads
     ///
     /// # Returns
-    /// - `PrecomputedInputs`: Bundle holding no nodes
-    pub(crate) fn new(key: &PrecomputeKey) -> Self {
-        PrecomputedInputs {
-            key: key.clone(),
-            rotation: key
-                .frame_rotation
-                .map(|(step, method)| (RotationStore::new(step), GridInterpolator::new(method))),
-            ephemeris: key
-                .ephemeris
-                .as_ref()
-                .map_or_else(Vec::new, |(step, method, channels)| {
-                    let derivatives = *method == InterpolationMethod::HermiteCubic;
-                    channels
-                        .iter()
-                        .map(|(_, q)| EphemerisStore::new(q.clone(), *step, derivatives))
-                        .collect()
-                }),
-            ephemeris_interpolator: GridInterpolator::new(
-                key.ephemeris
-                    .as_ref()
-                    .map_or(InterpolationMethod::Linear, |(_, method, _)| *method),
-            ),
-            space_weather: key.space_weather.then(SpaceWeatherStore::new),
+    /// - `PrecomputeView`: View sharing the stores' current snapshots
+    fn snapshot(&mut self, needs: &PrecomputeNeeds) -> PrecomputeView {
+        let rotation = needs.rotation.map(|(step, method)| {
+            (
+                Arc::clone(self.rotation_slot(step)),
+                GridInterpolator::new(method),
+            )
+        });
+        let mut ephemeris: Vec<Arc<EphemerisStore>> = Vec::new();
+        let mut roles = Vec::new();
+        let mut ephemeris_method = InterpolationMethod::Linear;
+        if let Some((step, method, channels)) = &needs.ephemeris {
+            ephemeris_method = *method;
+            let derivatives = *method == InterpolationMethod::HermiteCubic;
+            for (role, query) in channels {
+                let i = match ephemeris.iter().position(|s| s.query() == query) {
+                    Some(i) => i,
+                    None => {
+                        ephemeris.push(Arc::clone(self.ephemeris_slot(query, *step, derivatives)));
+                        ephemeris.len() - 1
+                    }
+                };
+                roles.push((role.clone(), i));
+            }
+        }
+        let space_weather = needs
+            .space_weather
+            .then(|| Arc::clone(self.space_weather_slot()));
+        PrecomputeView {
+            rotation,
+            ephemeris,
+            ephemeris_interpolator: GridInterpolator::new(ephemeris_method),
+            roles,
+            space_weather,
         }
     }
+}
 
-    /// Key this bundle was built for.
+/// Replace a table slot with an extended store unless the slot already holds
+/// the span.
+///
+/// # Arguments
+/// - `slot`: The table's current store
+/// - `extended`: Store holding the span
+/// - `holds`: Whether a store holds the span
+///
+/// # Returns
+/// - `Arc<S>`: The store the slot holds afterwards
+fn install<S>(slot: &mut Arc<S>, extended: &Arc<S>, holds: impl Fn(&S) -> bool) -> Arc<S> {
+    if !holds(slot) {
+        *slot = Arc::clone(extended);
+    }
+    Arc::clone(slot)
+}
+
+/// Shared tables of precomputed time-only force-model inputs.
+///
+/// Holds independent frame-rotation, ephemeris and space-weather stores on the
+/// absolute grid. Propagators read the table through a [`PrecomputeView`]
+/// built by [`PrecomputeTable::view`], which extends the stores a force model
+/// needs over a span. Clones share the same stores.
+#[derive(Clone, Default)]
+pub(crate) struct PrecomputeTable {
+    inner: Arc<Mutex<TableStores>>,
+}
+
+impl PrecomputeTable {
+    /// Create a table holding no stores.
     ///
     /// # Returns
-    /// - `&PrecomputeKey`: The bundle's key
-    pub(crate) fn key(&self) -> &PrecomputeKey {
-        &self.key
+    /// - `PrecomputeTable`: Empty table
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
-    /// Whether every table holds the nodes its interpolation method reads for
+    /// Drop every store.
+    ///
+    /// Views built earlier keep their snapshots, which remain valid; the next
+    /// [`PrecomputeTable::view`] recreates and refills the stores it needs.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn clear(&self) {
+        *self.inner.lock().unwrap() = TableStores::default();
+    }
+
+    /// Whether two handles share the same stores.
+    ///
+    /// # Arguments
+    /// - `other`: Table to compare with
+    ///
+    /// # Returns
+    /// - `bool`: `true` when `other` is a clone of this table
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn ptr_eq(&self, other: &PrecomputeTable) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// View of the stores a force model needs, extended over the span between
+    /// two epochs.
+    ///
+    /// Missing nodes are computed into private copies of the stores without
+    /// holding the table lock. Each extended copy is then installed unless the
+    /// table's current store already holds the span.
+    ///
+    /// # Arguments
+    /// - `needs`: Inputs the force model reads
+    /// - `start`: One end of the span
+    /// - `end`: The other end of the span
+    ///
+    /// # Returns
+    /// - `Result<PrecomputeView, BraheError>`: View covering the span, or the first ephemeris
+    ///   query error
+    pub(crate) fn view(
+        &self,
+        needs: &PrecomputeNeeds,
+        start: Epoch,
+        end: Epoch,
+    ) -> Result<PrecomputeView, BraheError> {
+        let mut view = self.inner.lock().unwrap().snapshot(needs);
+
+        let mut extended_ephemeris = Vec::new();
+        for (i, store) in view.ephemeris.iter_mut().enumerate() {
+            let need = view.ephemeris_interpolator.span(store.step(), start, end);
+            if !store.holds(need) {
+                Arc::make_mut(store).ensure(need)?;
+                extended_ephemeris.push((i, need));
+            }
+        }
+        let mut extended_rotation = None;
+        if let Some((store, interp)) = view.rotation.as_mut() {
+            let need = interp.span(store.step(), start, end);
+            if !store.holds(need) {
+                Arc::make_mut(store).ensure(need);
+                extended_rotation = Some(need);
+            }
+        }
+        let mut extended_space_weather = None;
+        if let Some(store) = view.space_weather.as_mut() {
+            let (first, last) = SpaceWeatherStore::day_range(start, end);
+            if !store.holds(first, last) {
+                Arc::make_mut(store).ensure(first, last);
+                extended_space_weather = Some((first, last));
+            }
+        }
+
+        if extended_ephemeris.is_empty()
+            && extended_rotation.is_none()
+            && extended_space_weather.is_none()
+        {
+            return Ok(view);
+        }
+        let mut stores = self.inner.lock().unwrap();
+        for (i, need) in extended_ephemeris {
+            let store = &mut view.ephemeris[i];
+            let slot = stores.ephemeris_slot(store.query(), store.step(), store.derivatives());
+            *store = install(slot, store, |s| s.holds(need));
+        }
+        if let (Some(need), Some((store, _))) = (extended_rotation, view.rotation.as_mut()) {
+            let slot = stores.rotation_slot(store.step());
+            *store = install(slot, store, |s| s.holds(need));
+        }
+        if let (Some((first, last)), Some(store)) =
+            (extended_space_weather, view.space_weather.as_mut())
+        {
+            let slot = stores.space_weather_slot();
+            *store = install(slot, store, |s| s.holds(first, last));
+        }
+        Ok(view)
+    }
+
+    /// Number of rotation and ephemeris stores, and whether a space-weather
+    /// store is present.
+    #[cfg(test)]
+    pub(crate) fn store_counts(&self) -> (usize, usize, bool) {
+        let stores = self.inner.lock().unwrap();
+        (
+            stores.rotation.len(),
+            stores.ephemeris.len(),
+            stores.space_weather.is_some(),
+        )
+    }
+}
+
+impl fmt::Debug for PrecomputeTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let stores = self.inner.lock().unwrap();
+        f.debug_struct("PrecomputeTable")
+            .field("rotation_stores", &stores.rotation.len())
+            .field("ephemeris_stores", &stores.ephemeris.len())
+            .field("space_weather", &stores.space_weather.is_some())
+            .finish()
+    }
+}
+
+/// Snapshot of the [`PrecomputeTable`] stores one force model reads.
+///
+/// Holds an `Arc` of each store paired with the interpolation its reader uses,
+/// and maps each ephemeris channel's force-model site to its store. A view never
+/// changes; extending a table produces new store snapshots that later views
+/// pick up.
+pub(crate) struct PrecomputeView {
+    rotation: Option<(Arc<RotationStore>, GridInterpolator)>,
+    ephemeris: Vec<Arc<EphemerisStore>>,
+    ephemeris_interpolator: GridInterpolator,
+    roles: Vec<(ChannelRole, usize)>,
+    space_weather: Option<Arc<SpaceWeatherStore>>,
+}
+
+impl PrecomputeView {
+    /// View whose stores hold nothing.
+    ///
+    /// # Arguments
+    /// - `needs`: Inputs the force model reads
+    ///
+    /// # Returns
+    /// - `PrecomputeView`: View with an empty store for each need, which covers no epoch
+    ///   unless `needs` has no tables
+    pub(crate) fn empty(needs: &PrecomputeNeeds) -> Self {
+        TableStores::default().snapshot(needs)
+    }
+
+    /// Whether every store holds the nodes its interpolation method reads for
     /// queries in the span between two epochs.
     ///
     /// # Arguments
@@ -1183,7 +1407,7 @@ impl PrecomputedInputs {
     /// - `end`: The other end of the span
     ///
     /// # Returns
-    /// - `bool`: `true` when no table needs extending to cover the span
+    /// - `bool`: `true` when no store needs extending to cover the span
     pub(crate) fn covers_span(&self, start: Epoch, end: Epoch) -> bool {
         self.rotation
             .as_ref()
@@ -1197,52 +1421,26 @@ impl PrecomputedInputs {
             })
     }
 
-    /// Whether every table holds the nodes its interpolation method reads at an epoch.
+    /// Whether every store holds the nodes its interpolation method reads at an epoch.
     ///
     /// # Arguments
     /// - `epoch`: Epoch to check
     ///
     /// # Returns
-    /// - `bool`: `true` when each table holds the nodes its interpolation method reads for
+    /// - `bool`: `true` when each store holds the nodes its interpolation method reads for
     ///   queries in the grid interval containing `epoch`
     pub(crate) fn covers(&self, epoch: Epoch) -> bool {
         self.covers_span(epoch, epoch)
     }
 
-    /// Extend every table to hold the nodes its interpolation method reads for
-    /// queries in the span between two epochs.
-    ///
-    /// Does nothing when the span is already covered.
-    ///
-    /// # Arguments
-    /// - `start`: One end of the span
-    /// - `end`: The other end of the span
-    ///
-    /// # Returns
-    /// - `Result<(), BraheError>`: `Ok(())` once every table covers the span, or the first
-    ///   ephemeris query error
-    pub(crate) fn ensure(&mut self, start: Epoch, end: Epoch) -> Result<(), BraheError> {
-        for store in &mut self.ephemeris {
-            store.ensure(self.ephemeris_interpolator.span(store.step(), start, end))?;
-        }
-        if let Some((store, interp)) = self.rotation.as_mut() {
-            store.ensure(interp.span(store.step(), start, end));
-        }
-        if let Some(store) = self.space_weather.as_mut() {
-            let (first, last) = SpaceWeatherStore::day_range(start, end);
-            store.ensure(first, last);
-        }
-        Ok(())
-    }
-
-    /// GCRF to ITRF rotation from the frame-rotation table.
+    /// GCRF to ITRF rotation from the frame-rotation store.
     ///
     /// # Arguments
     /// - `epoch`: Epoch to evaluate
     ///
     /// # Returns
-    /// - `Option<SMatrix3>`: Interpolated rotation, or `None` when the bundle has no
-    ///   frame-rotation table or the table does not bracket `epoch`
+    /// - `Option<SMatrix3>`: Interpolated rotation, or `None` when the view has no
+    ///   frame-rotation store or the store lacks a node the interpolation reads
     pub(crate) fn rotation(&self, epoch: Epoch) -> Option<SMatrix3> {
         let (store, interp) = self.rotation.as_ref()?;
         store.rotation(interp, epoch)
@@ -1256,44 +1454,46 @@ impl PrecomputedInputs {
     ///
     /// # Returns
     /// - `Option<[f64; 6]>`: The channel's interpolated values in the first
-    ///   [`ChannelQuery::dim`] entries and zeros after them, or `None` when the key lists no
-    ///   channel for `role` or the table does not bracket `epoch`
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// inputs.ensure(epoch, epoch + 3600.0)?;
-    /// let s = inputs.ephemeris(&ChannelRole::ThirdBody(0), epoch + 90.0).unwrap();
-    /// ```
+    ///   [`ChannelQuery::dim`] entries and zeros after them, or `None` when no channel feeds
+    ///   `role` or the store lacks a node the interpolation reads
     pub(crate) fn ephemeris(&self, role: &ChannelRole, epoch: Epoch) -> Option<[f64; 6]> {
-        let (_, _, channels) = self.key.ephemeris.as_ref()?;
-        let channel = channels.iter().position(|(r, _)| r == role)?;
-        self.ephemeris
-            .get(channel)?
-            .value(&self.ephemeris_interpolator, epoch)
+        let (_, i) = self.roles.iter().find(|(r, _)| r == role)?;
+        self.ephemeris[*i].value(&self.ephemeris_interpolator, epoch)
     }
 
     /// Space-weather store.
     ///
     /// # Returns
-    /// - `Option<&SpaceWeatherStore>`: The store, or `None` when the key has no space-weather
-    ///   table
+    /// - `Option<&SpaceWeatherStore>`: The store, or `None` when the force model does not read
+    ///   space weather through a store
     pub(crate) fn space_weather(&self) -> Option<&SpaceWeatherStore> {
-        self.space_weather.as_ref()
+        self.space_weather.as_deref()
     }
 
-    /// Number of frame-rotation nodes computed over the bundle's lifetime.
+    /// Frame-rotation store.
+    #[cfg(test)]
+    pub(crate) fn rotation_store(&self) -> Option<&Arc<RotationStore>> {
+        self.rotation.as_ref().map(|(store, _)| store)
+    }
+
+    /// Ephemeris store feeding a force-model site.
+    #[cfg(test)]
+    pub(crate) fn ephemeris_store(&self, role: &ChannelRole) -> Option<&Arc<EphemerisStore>> {
+        let (_, i) = self.roles.iter().find(|(r, _)| r == role)?;
+        self.ephemeris.get(*i)
+    }
+
+    /// Number of frame-rotation nodes the store has computed over its lifetime.
     #[cfg(test)]
     pub(crate) fn rotation_nodes_computed(&self) -> usize {
-        self.rotation
-            .as_ref()
-            .map_or(0, |(store, _)| store.nodes_computed)
+        self.rotation_store()
+            .map_or(0, |store| store.nodes_computed)
     }
 
-    /// Node range held by the frame-rotation table.
+    /// Node range held by the frame-rotation store.
     #[cfg(test)]
     pub(crate) fn rotation_coverage(&self) -> Option<NodeRange> {
-        self.rotation.as_ref()?.0.coverage()
+        self.rotation_store()?.coverage()
     }
 }
 
@@ -1564,7 +1764,7 @@ mod tests {
 
     #[test]
     #[parallel]
-    fn test_precompute_key_distinguishes_channel_roles() {
+    fn test_PrecomputeNeeds_from_force_config_roles_and_interpolation() {
         let config = |entries: Vec<ThirdBodyConfiguration>| ForceModelConfig {
             third_body: Some(entries),
             precompute: Some(PrecomputeConfig::default()),
@@ -1579,18 +1779,86 @@ mod tests {
             third_body_entry(ThirdBody::Moon, EphemerisSource::DE440s),
             third_body_entry(ThirdBody::Venus, EphemerisSource::DE440s),
         ]);
-        let short_key = PrecomputeKey::from_force_config(&short).unwrap();
-        let long_key = PrecomputeKey::from_force_config(&long).unwrap();
-        assert_ne!(short_key, long_key);
+        let moon = ChannelQuery::GeocentricThirdBody {
+            body: ThirdBody::Moon,
+            source: EphemerisSource::DE440s,
+        };
+        let venus = ChannelQuery::GeocentricThirdBody {
+            body: ThirdBody::Venus,
+            source: EphemerisSource::DE440s,
+        };
+        let short_needs = PrecomputeNeeds::from_force_config(&short).unwrap();
+        let long_needs = PrecomputeNeeds::from_force_config(&long).unwrap();
+        let (_, _, short_channels) = short_needs.ephemeris.as_ref().unwrap();
+        let (_, _, long_channels) = long_needs.ephemeris.as_ref().unwrap();
         assert_eq!(
-            short_key,
-            PrecomputeKey::from_force_config(&short.clone()).unwrap()
+            short_channels,
+            &vec![
+                (ChannelRole::ThirdBody(0), moon.clone()),
+                (ChannelRole::ThirdBody(1), venus.clone()),
+            ]
         );
+        assert_eq!(
+            long_channels,
+            &vec![
+                (ChannelRole::ThirdBody(1), moon),
+                (ChannelRole::ThirdBody(2), venus),
+            ]
+        );
+        assert_ne!(short_needs, long_needs);
+        assert_eq!(
+            short_needs,
+            PrecomputeNeeds::from_force_config(&short.clone()).unwrap()
+        );
+
+        let methods = |frame_rotation_interpolation, ephemeris_interpolation| {
+            let needs = PrecomputeNeeds::from_force_config(&ForceModelConfig {
+                precompute: Some(PrecomputeConfig {
+                    frame_rotation_interpolation,
+                    ephemeris_interpolation,
+                    ..PrecomputeConfig::default()
+                }),
+                ..ForceModelConfig::default()
+            })
+            .unwrap();
+            let (rotation_step, rotation) = needs.rotation.unwrap();
+            let (ephemeris_step, ephemeris, _) = needs.ephemeris.unwrap();
+            assert_eq!(
+                rotation_step,
+                PrecomputeConfig::default().frame_rotation_step.unwrap()
+            );
+            assert_eq!(
+                ephemeris_step,
+                PrecomputeConfig::default().ephemeris_step.unwrap()
+            );
+            (rotation, ephemeris)
+        };
+        for (rotation, ephemeris) in [
+            (InterpolationMethod::Linear, InterpolationMethod::Linear),
+            (
+                InterpolationMethod::Lagrange { degree: 3 },
+                InterpolationMethod::Linear,
+            ),
+            (
+                InterpolationMethod::Lagrange { degree: 5 },
+                InterpolationMethod::Linear,
+            ),
+            (
+                InterpolationMethod::Linear,
+                InterpolationMethod::HermiteCubic,
+            ),
+            (
+                InterpolationMethod::Linear,
+                InterpolationMethod::Lagrange { degree: 3 },
+            ),
+        ] {
+            assert_eq!(methods(rotation, ephemeris), (rotation, ephemeris));
+        }
     }
 
     #[test]
     #[parallel]
-    fn test_precompute_key_ephemeris_only_for_non_earth_central() {
+    fn test_PrecomputeNeeds_ephemeris_only_for_non_earth_central() {
         let cfg = ForceModelConfig {
             precompute: Some(PrecomputeConfig::default()),
             ..ForceModelConfig::for_body(
@@ -1603,10 +1871,12 @@ mod tests {
                 None,
             )
         };
-        let key = PrecomputeKey::from_force_config(&cfg).unwrap();
-        let inputs = PrecomputedInputs::new(&key);
-        assert!(inputs.rotation.is_none());
-        assert!(!inputs.ephemeris.is_empty());
+        let needs = PrecomputeNeeds::from_force_config(&cfg).unwrap();
+        assert!(needs.rotation.is_none());
+        assert!(!needs.ephemeris.as_ref().unwrap().2.is_empty());
+        let view = PrecomputeView::empty(&needs);
+        assert!(view.rotation.is_none());
+        assert!(!view.ephemeris.is_empty());
 
         let no_ephemeris = ForceModelConfig {
             precompute: Some(PrecomputeConfig {
@@ -1615,7 +1885,7 @@ mod tests {
             }),
             ..cfg
         };
-        assert_eq!(PrecomputeKey::from_force_config(&no_ephemeris), None);
+        assert_eq!(PrecomputeNeeds::from_force_config(&no_ephemeris), None);
     }
 
     #[test]
@@ -1923,7 +2193,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_PrecomputedInputs_ephemeris_by_role() {
+    fn test_PrecomputeView_ephemeris_by_role() {
         setup_global_test_eop();
         setup_global_test_spice();
         let cfg = ForceModelConfig {
@@ -1934,13 +2204,12 @@ mod tests {
             precompute: Some(PrecomputeConfig::default()),
             ..ForceModelConfig::earth_gravity()
         };
-        let key = PrecomputeKey::from_force_config(&cfg).unwrap();
-        let mut inputs = PrecomputedInputs::new(&key);
+        let needs = PrecomputeNeeds::from_force_config(&cfg).unwrap();
         let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
-        assert!(!inputs.covers(t0));
-        inputs.ensure(t0, t0 + 900.0).unwrap();
-        assert!(inputs.covers_span(t0, t0 + 900.0));
-        assert!(!inputs.covers(t0 + 86400.0));
+        assert!(!PrecomputeView::empty(&needs).covers(t0));
+        let view = PrecomputeTable::new().view(&needs, t0, t0 + 900.0).unwrap();
+        assert!(view.covers_span(t0, t0 + 900.0));
+        assert!(!view.covers(t0 + 86400.0));
 
         let (k, _) = NodeRange::locate(60.0, t0 + 300.0);
         let node = grid_anchor() + k as f64 * 60.0;
@@ -1950,10 +2219,10 @@ mod tests {
         }
         .evaluate(node)
         .unwrap();
-        let value = inputs.ephemeris(&ChannelRole::ThirdBody(1), node).unwrap();
+        let value = view.ephemeris(&ChannelRole::ThirdBody(1), node).unwrap();
         assert_eq!(&value[..3], moon.as_slice());
-        assert!(inputs.ephemeris(&ChannelRole::ThirdBody(0), node).is_none());
-        assert!(inputs.ephemeris(&ChannelRole::TideSunMoon, node).is_none());
+        assert!(view.ephemeris(&ChannelRole::ThirdBody(0), node).is_none());
+        assert!(view.ephemeris(&ChannelRole::TideSunMoon, node).is_none());
     }
 
     #[test]
@@ -2194,22 +2463,24 @@ mod tests {
 
     #[test]
     #[parallel]
-    fn test_PrecomputedInputs_ensure_without_tables() {
-        let mut inputs = PrecomputedInputs::new(&PrecomputeKey {
-            frame_rotation: None,
+    fn test_PrecomputeTable_view_without_tables() {
+        let needs = PrecomputeNeeds {
+            rotation: None,
             ephemeris: None,
             space_weather: false,
-        });
+        };
+        let table = PrecomputeTable::new();
         let t0 = grid_anchor() + 600.0 * 40000.0 + 300.0;
-        inputs.ensure(t0, t0 + 3600.0).unwrap();
-        assert!(inputs.covers_span(t0, t0 + 3600.0));
-        assert!(inputs.rotation(t0).is_none());
-        assert_eq!(inputs.rotation_nodes_computed(), 0);
+        let view = table.view(&needs, t0, t0 + 3600.0).unwrap();
+        assert!(view.covers_span(t0, t0 + 3600.0));
+        assert!(view.rotation(t0).is_none());
+        assert_eq!(view.rotation_nodes_computed(), 0);
+        assert_eq!(table.store_counts(), (0, 0, false));
     }
 
     #[test]
     #[parallel]
-    fn test_PrecomputedInputs_ensure_covered_span_computes_nothing() {
+    fn test_PrecomputeTable_view_covered_span_computes_nothing() {
         setup_global_test_eop();
         let cfg = ForceModelConfig {
             precompute: Some(PrecomputeConfig {
@@ -2218,15 +2489,20 @@ mod tests {
             }),
             ..ForceModelConfig::earth_gravity()
         };
-        let mut inputs = PrecomputedInputs::new(&PrecomputeKey::from_force_config(&cfg).unwrap());
+        let needs = PrecomputeNeeds::from_force_config(&cfg).unwrap();
+        let table = PrecomputeTable::new();
         let t0 = grid_anchor() + 600.0 * 40000.0 + 300.0;
-        inputs.ensure(t0, t0 + 3600.0).unwrap();
-        let computed = inputs.rotation_nodes_computed();
+        let first = table.view(&needs, t0, t0 + 3600.0).unwrap();
+        let computed = first.rotation_nodes_computed();
         assert!(computed > 0);
 
-        inputs.ensure(t0 + 600.0, t0 + 1200.0).unwrap();
-        assert_eq!(inputs.rotation_nodes_computed(), computed);
-        assert!(inputs.covers_span(t0, t0 + 3600.0));
+        let second = table.view(&needs, t0 + 600.0, t0 + 1200.0).unwrap();
+        assert_eq!(second.rotation_nodes_computed(), computed);
+        assert!(second.covers_span(t0, t0 + 3600.0));
+        assert!(Arc::ptr_eq(
+            second.rotation_store().unwrap(),
+            first.rotation_store().unwrap()
+        ));
     }
 
     fn table_methods() -> Vec<InterpolationMethod> {
@@ -2347,7 +2623,7 @@ mod tests {
 
     #[test]
     #[parallel]
-    fn test_PrecomputedInputs_lagrange_covers_matches_lookup() {
+    fn test_PrecomputeView_lagrange_covers_matches_lookup() {
         setup_global_test_eop();
         let cfg = ForceModelConfig {
             precompute: Some(PrecomputeConfig {
@@ -2357,63 +2633,197 @@ mod tests {
             }),
             ..ForceModelConfig::earth_gravity()
         };
-        let key = PrecomputeKey::from_force_config(&cfg).unwrap();
-        let mut inputs = PrecomputedInputs::new(&key);
+        let needs = PrecomputeNeeds::from_force_config(&cfg).unwrap();
+        let table = PrecomputeTable::new();
         let t0 = grid_anchor() + 600.0 * 40000.0 + 100.0;
-        inputs.ensure(t0, t0 + 1700.0).unwrap();
-        assert!(inputs.covers_span(t0, t0 + 1700.0));
+        let view = table.view(&needs, t0, t0 + 1700.0).unwrap();
+        assert!(view.covers_span(t0, t0 + 1700.0));
         let mut t = -1200.0;
         while t <= 3000.0 {
             let e = t0 + t;
-            assert_eq!(inputs.covers(e), inputs.rotation(e).is_some(), "offset {t}");
+            assert_eq!(view.covers(e), view.rotation(e).is_some(), "offset {t}");
             t += 50.0;
         }
-        assert!(!inputs.covers(t0 + 3000.0));
-        inputs.ensure(t0 + 3000.0, t0 + 3000.0).unwrap();
-        assert!(inputs.covers(t0 + 3000.0));
-        assert!(inputs.rotation(t0 + 3000.0).is_some());
+        assert!(!view.covers(t0 + 3000.0));
+        let view = table.view(&needs, t0 + 3000.0, t0 + 3000.0).unwrap();
+        assert!(view.covers(t0 + 3000.0));
+        assert!(view.rotation(t0 + 3000.0).is_some());
+    }
+
+    /// Needs reading only geocentric third-body ephemeris channels on a 60 s grid.
+    fn third_body_needs(
+        bodies: &[(ThirdBody, EphemerisSource)],
+        method: InterpolationMethod,
+    ) -> PrecomputeNeeds {
+        PrecomputeNeeds {
+            rotation: None,
+            ephemeris: Some((
+                60.0,
+                method,
+                bodies
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (body, source))| {
+                        (
+                            ChannelRole::ThirdBody(i),
+                            ChannelQuery::GeocentricThirdBody {
+                                body: body.clone(),
+                                source: *source,
+                            },
+                        )
+                    })
+                    .collect(),
+            )),
+            space_weather: false,
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_PrecomputeTable_cross_model_reuses_common_store() {
+        setup_global_test_eop();
+        setup_global_test_spice();
+        let linear = InterpolationMethod::Linear;
+        let needs_sun = third_body_needs(&[(ThirdBody::Sun, EphemerisSource::DE440s)], linear);
+        let needs_sun_moon = third_body_needs(
+            &[
+                (ThirdBody::Sun, EphemerisSource::DE440s),
+                (ThirdBody::Moon, EphemerisSource::DE440s),
+            ],
+            linear,
+        );
+        let table = PrecomputeTable::new();
+        let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 13.0, 0.0, TimeSystem::UTC);
+        let sun_only = table.view(&needs_sun, t0, t0 + 3600.0).unwrap();
+        let sun_computed = sun_only
+            .ephemeris_store(&ChannelRole::ThirdBody(0))
+            .unwrap()
+            .nodes_computed;
+
+        let both = table.view(&needs_sun_moon, t0, t0 + 7200.0).unwrap();
+        let interp = GridInterpolator::new(linear);
+        let first_span = interp.span(60.0, t0, t0 + 3600.0);
+        let full_span = interp.span(60.0, t0, t0 + 7200.0);
+        let sun = both.ephemeris_store(&ChannelRole::ThirdBody(0)).unwrap();
+        assert_eq!(
+            sun.nodes_computed - sun_computed,
+            (full_span.k_max - first_span.k_max) as usize
+        );
+        let moon = both.ephemeris_store(&ChannelRole::ThirdBody(1)).unwrap();
+        assert!(moon.holds(full_span));
+        assert!(both.covers_span(t0, t0 + 7200.0));
+        assert_eq!(table.store_counts(), (0, 2, false));
+    }
+
+    #[test]
+    #[serial]
+    fn test_PrecomputeTable_distinct_sources_distinct_stores() {
+        setup_global_test_eop();
+        setup_global_test_spice();
+        let linear = InterpolationMethod::Linear;
+        let sources = [
+            EphemerisSource::DE440s,
+            EphemerisSource::SPK(SPICEKernel::DE440s),
+        ];
+        let table = PrecomputeTable::new();
+        let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 13.0, 0.0, TimeSystem::UTC);
+        let (k, _) = NodeRange::locate(60.0, t0 + 300.0);
+        let node = grid_anchor() + k as f64 * 60.0;
+        let mut stores = Vec::new();
+        for source in sources {
+            let view = table
+                .view(
+                    &third_body_needs(&[(ThirdBody::Sun, source)], linear),
+                    t0,
+                    t0 + 900.0,
+                )
+                .unwrap();
+            let exact = ChannelQuery::GeocentricThirdBody {
+                body: ThirdBody::Sun,
+                source,
+            }
+            .evaluate(node)
+            .unwrap();
+            let value = view.ephemeris(&ChannelRole::ThirdBody(0), node).unwrap();
+            for (v, x) in value.iter().zip(&exact) {
+                assert_eq!(v.to_bits(), x.to_bits(), "{source:?}");
+            }
+            stores.push(Arc::clone(
+                view.ephemeris_store(&ChannelRole::ThirdBody(0)).unwrap(),
+            ));
+        }
+        assert!(!Arc::ptr_eq(&stores[0], &stores[1]));
+        assert_eq!(table.store_counts(), (0, 2, false));
+    }
+
+    #[test]
+    #[serial]
+    fn test_PrecomputeTable_hermite_and_linear_use_separate_stores() {
+        setup_global_test_eop();
+        setup_global_test_spice();
+        let bodies = [(ThirdBody::Moon, EphemerisSource::DE440s)];
+        let table = PrecomputeTable::new();
+        let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 13.0, 0.0, TimeSystem::UTC);
+        let linear = table
+            .view(
+                &third_body_needs(&bodies, InterpolationMethod::Linear),
+                t0,
+                t0 + 900.0,
+            )
+            .unwrap();
+        let hermite = table
+            .view(
+                &third_body_needs(&bodies, InterpolationMethod::HermiteCubic),
+                t0,
+                t0 + 900.0,
+            )
+            .unwrap();
+        let role = ChannelRole::ThirdBody(0);
+        assert!(!linear.ephemeris_store(&role).unwrap().derivatives());
+        assert!(hermite.ephemeris_store(&role).unwrap().derivatives());
+        assert!(!Arc::ptr_eq(
+            linear.ephemeris_store(&role).unwrap(),
+            hermite.ephemeris_store(&role).unwrap()
+        ));
+        assert_eq!(table.store_counts(), (0, 2, false));
     }
 
     #[test]
     #[parallel]
-    fn test_precompute_key_distinguishes_interpolation() {
-        let config = |frame_rotation_interpolation, ephemeris_interpolation| ForceModelConfig {
-            precompute: Some(PrecomputeConfig {
-                frame_rotation_interpolation,
-                ephemeris_interpolation,
-                ..PrecomputeConfig::default()
-            }),
-            ..ForceModelConfig::default()
+    fn test_PrecomputeTable_clear_keeps_old_view_valid() {
+        setup_global_test_eop();
+        let needs = PrecomputeNeeds {
+            rotation: Some((600.0, InterpolationMethod::Linear)),
+            ephemeris: None,
+            space_weather: false,
         };
-        let key = |a, b| PrecomputeKey::from_force_config(&config(a, b)).unwrap();
-        let linear = key(InterpolationMethod::Linear, InterpolationMethod::Linear);
+        let table = PrecomputeTable::new();
+        let t0 = grid_anchor() + 600.0 * 40000.0 + 300.0;
+        let e = t0 + 1234.5;
+        let v1 = table.view(&needs, t0, t0 + 3600.0).unwrap();
+        let r1 = v1.rotation(e).unwrap();
+
+        table.clear();
+        assert_eq!(table.store_counts(), (0, 0, false));
+        assert_eq!(v1.rotation(e).unwrap(), r1);
+
+        let v2 = table.view(&needs, t0, t0 + 3600.0).unwrap();
+        assert!(!Arc::ptr_eq(
+            v1.rotation_store().unwrap(),
+            v2.rotation_store().unwrap()
+        ));
         assert_eq!(
-            linear,
-            key(InterpolationMethod::Linear, InterpolationMethod::Linear)
+            v2.rotation_nodes_computed(),
+            v1.rotation_store()
+                .unwrap()
+                .coverage()
+                .map_or(0, |c| { (c.k_max - c.k_min + 1) as usize })
         );
-        let rotation_lagrange = key(
-            InterpolationMethod::Lagrange { degree: 3 },
-            InterpolationMethod::Linear,
-        );
-        let ephemeris_hermite = key(
-            InterpolationMethod::Linear,
-            InterpolationMethod::HermiteCubic,
-        );
-        let ephemeris_lagrange = key(
-            InterpolationMethod::Linear,
-            InterpolationMethod::Lagrange { degree: 3 },
-        );
-        assert_ne!(linear, rotation_lagrange);
-        assert_ne!(linear, ephemeris_hermite);
-        assert_ne!(linear, ephemeris_lagrange);
-        assert_ne!(ephemeris_hermite, ephemeris_lagrange);
-        assert_ne!(
-            rotation_lagrange,
-            key(
-                InterpolationMethod::Lagrange { degree: 5 },
-                InterpolationMethod::Linear,
-            )
-        );
+        assert!(v2.rotation_nodes_computed() > 0);
+        let r2 = v2.rotation(e).unwrap();
+        for (a, b) in r1.iter().zip(r2.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 
     #[test]

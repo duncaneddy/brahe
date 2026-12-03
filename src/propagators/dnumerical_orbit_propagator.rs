@@ -15940,7 +15940,7 @@ mod tests {
     }
 
     #[test]
-    #[parallel]
+    #[serial]
     fn test_precompute_private_extension_in_place() {
         setup_global_test_eop();
         crate::utils::testing::setup_global_test_spice();
@@ -15990,6 +15990,48 @@ mod tests {
         assert_eq!(store_ptrs(&held), before);
         assert_eq!(held.rotation_coverage(), held_coverage);
         assert!(!held.covers(t0 + 10800.0));
+    }
+
+    #[test]
+    #[serial]
+    fn test_precompute_handle_refresh_error_stores_table_snapshot() {
+        // de440s ends on 2150-01-22, so the Sun store cannot extend two days
+        // past this epoch.
+        setup_global_test_eop();
+        crate::utils::testing::setup_global_test_spice();
+        let (_, state) = precompute_test_epoch_state();
+        let t0 = Epoch::from_datetime(2150, 1, 20, 0, 0, 0.0, 0.0, TimeSystem::UTC);
+        let mut prop = DNumericalOrbitPropagator::new(
+            t0,
+            state,
+            precompute_rk4_30s(),
+            ForceModelConfig {
+                third_body: Some(vec![ThirdBody::Sun.into()]),
+                precompute: Some(PrecomputeConfig {
+                    ephemeris_step: Some(60.0),
+                    ..precompute_rotation_only()
+                }),
+                ..ForceModelConfig::earth_gravity()
+            },
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let handle = Arc::clone(prop.precompute_handle().unwrap());
+
+        prop.ensure_precomputed(t0, t0 + 3600.0).unwrap();
+        assert!(prop.ensure_precomputed(t0, t0 + 2.0 * 86400.0).is_err());
+        let after_error = handle.view();
+        assert!(!Arc::ptr_eq(&after_error, &handle.empty));
+        assert!(after_error.covers_span(t0, t0 + 3600.0));
+        drop(after_error);
+
+        prop.ensure_precomputed(t0, t0 + 7200.0).unwrap();
+        assert!(handle.view().covers_span(t0, t0 + 7200.0));
+        prop.propagate_to(t0 + 7200.0).unwrap();
+        assert_eq!(prop.current_epoch(), t0 + 7200.0);
     }
 
     #[test]
@@ -16527,7 +16569,7 @@ mod tests {
     }
 
     #[test]
-    #[parallel]
+    #[serial]
     fn test_precompute_space_weather_not_filled_at_construction() {
         setup_global_test_eop();
         setup_global_test_space_weather();

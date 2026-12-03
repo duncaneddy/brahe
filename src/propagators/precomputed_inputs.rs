@@ -451,6 +451,20 @@ impl RotationStore {
         self.store.holds(need)
     }
 
+    /// Whether the store holds every node another store holds.
+    ///
+    /// # Arguments
+    /// - `other`: Store to compare with
+    ///
+    /// # Returns
+    /// - `bool`: `true` when `other` holds no node outside this store's coverage
+    pub(crate) fn contains(&self, other: &RotationStore) -> bool {
+        other
+            .store
+            .coverage()
+            .is_none_or(|cov| self.store.holds(cov))
+    }
+
     /// Extend the store to cover `need`, computing only missing nodes.
     ///
     /// Missing nodes are appended or prepended in place. When `need` is disjoint
@@ -926,6 +940,33 @@ impl EphemerisStore {
         self.derivatives
     }
 
+    /// Whether the store is the one for a query, grid step and derivative flag.
+    ///
+    /// # Arguments
+    /// - `query`: Query whose values the nodes hold
+    /// - `step`: Grid spacing in seconds
+    /// - `derivatives`: Whether nodes hold the query's time derivatives
+    ///
+    /// # Returns
+    /// - `bool`: `true` when all three match the store's
+    pub(crate) fn has_key(&self, query: &ChannelQuery, step: f64, derivatives: bool) -> bool {
+        self.query == *query && self.store.step == step && self.derivatives == derivatives
+    }
+
+    /// Whether the store holds every node another store holds.
+    ///
+    /// # Arguments
+    /// - `other`: Store to compare with
+    ///
+    /// # Returns
+    /// - `bool`: `true` when `other` holds no node outside this store's coverage
+    pub(crate) fn contains(&self, other: &EphemerisStore) -> bool {
+        other
+            .store
+            .coverage()
+            .is_none_or(|cov| self.store.holds(cov))
+    }
+
     /// Node range currently held, or `None` when empty.
     #[cfg(test)]
     pub(crate) fn coverage(&self) -> Option<NodeRange> {
@@ -1149,20 +1190,21 @@ impl TableStores {
         step: f64,
         derivatives: bool,
     ) -> &mut Arc<EphemerisStore> {
-        let i =
-            match self.ephemeris.iter().position(|s| {
-                s.query() == query && s.step() == step && s.derivatives() == derivatives
-            }) {
-                Some(i) => i,
-                None => {
-                    self.ephemeris.push(Arc::new(EphemerisStore::new(
-                        query.clone(),
-                        step,
-                        derivatives,
-                    )));
-                    self.ephemeris.len() - 1
-                }
-            };
+        let i = match self
+            .ephemeris
+            .iter()
+            .position(|s| s.has_key(query, step, derivatives))
+        {
+            Some(i) => i,
+            None => {
+                self.ephemeris.push(Arc::new(EphemerisStore::new(
+                    query.clone(),
+                    step,
+                    derivatives,
+                )));
+                self.ephemeris.len() - 1
+            }
+        };
         &mut self.ephemeris[i]
     }
 
@@ -1194,7 +1236,10 @@ impl TableStores {
             ephemeris_method = *method;
             let derivatives = *method == InterpolationMethod::HermiteCubic;
             for (role, query) in channels {
-                let i = match ephemeris.iter().position(|s| s.query() == query) {
+                let i = match ephemeris
+                    .iter()
+                    .position(|s| s.has_key(query, *step, derivatives))
+                {
                     Some(i) => i,
                     None => {
                         ephemeris.push(Arc::clone(self.ephemeris_slot(query, *step, derivatives)));
@@ -1232,23 +1277,24 @@ fn take_store<S>(stores: &mut Vec<Arc<S>>, same: impl Fn(&S) -> bool) -> Option<
 
 /// Return a store taken out of a table list.
 ///
-/// When the list meanwhile gained a store with the same key that holds the
-/// span, that store is kept and `store` is replaced by it; otherwise `store`
+/// When the list meanwhile gained a store with the same key that `keep`
+/// accepts, that store is kept and `store` is replaced by it; otherwise `store`
 /// is installed.
 ///
 /// # Arguments
 /// - `stores`: The table's stores of one kind
 /// - `store`: Store to return; set to the store the list holds afterwards
 /// - `same`: Whether a store has the same key as `store`
-/// - `holds`: Whether a store holds the span
+/// - `keep`: Whether the list's store (first argument) should be kept instead of `store`
+///   (second argument)
 fn reinstall_store<S>(
     stores: &mut Vec<Arc<S>>,
     store: &mut Arc<S>,
     same: impl Fn(&S) -> bool,
-    holds: impl Fn(&S) -> bool,
+    keep: impl Fn(&S, &S) -> bool,
 ) {
     match stores.iter().position(|s| same(s)) {
-        Some(i) if holds(&stores[i]) => *store = Arc::clone(&stores[i]),
+        Some(i) if keep(&stores[i], store) => *store = Arc::clone(&stores[i]),
         Some(i) => stores[i] = Arc::clone(store),
         None => stores.push(Arc::clone(store)),
     }
@@ -1302,8 +1348,8 @@ impl PrecomputeTable {
     /// does not is taken out of the table, extended without holding the table
     /// lock, and returned: in place when no other view holds it, otherwise as
     /// an extended copy. A store the table meanwhile regained for the same key
-    /// is kept when it holds the span. Stores taken out are returned to the
-    /// table on error as well.
+    /// is kept when it holds the span and every node of the returned store.
+    /// Stores taken out are returned to the table on error as well.
     ///
     /// # Arguments
     /// - `needs`: Inputs the force model reads
@@ -1319,6 +1365,9 @@ impl PrecomputeTable {
         start: Epoch,
         end: Epoch,
     ) -> Result<PrecomputeView, BraheError> {
+        let days = needs
+            .space_weather
+            .then(|| SpaceWeatherStore::day_range(start, end));
         let mut taken_ephemeris = Vec::new();
         let mut taken_rotation = None;
         let mut taken_space_weather = None;
@@ -1331,7 +1380,7 @@ impl PrecomputeTable {
                     let (query, step, derivatives) =
                         (store.query().clone(), store.step(), store.derivatives());
                     if let Some(owned) = take_store(&mut stores.ephemeris, |s| {
-                        s.query() == &query && s.step() == step && s.derivatives() == derivatives
+                        s.has_key(&query, step, derivatives)
                     }) {
                         *store = owned;
                     }
@@ -1348,14 +1397,13 @@ impl PrecomputeTable {
                     taken_rotation = Some(need);
                 }
             }
-            if let Some(store) = view.space_weather.as_mut() {
-                let (first, last) = SpaceWeatherStore::day_range(start, end);
-                if !store.holds(first, last) {
-                    if let Some(owned) = stores.space_weather.take() {
-                        *store = owned;
-                    }
-                    taken_space_weather = Some((first, last));
+            if let (Some(store), Some((first, last))) = (view.space_weather.as_mut(), days)
+                && !store.holds(first, last)
+            {
+                if let Some(owned) = stores.space_weather.take() {
+                    *store = owned;
                 }
+                taken_space_weather = Some((first, last));
             }
             view
         };
@@ -1390,8 +1438,8 @@ impl PrecomputeTable {
             reinstall_store(
                 &mut stores.ephemeris,
                 store,
-                |s| s.query() == &query && s.step() == step && s.derivatives() == derivatives,
-                |s| s.holds(need),
+                |s| s.has_key(&query, step, derivatives),
+                |current, ours| current.holds(need) && current.contains(ours),
             );
         }
         if let (Some(need), Some((store, _))) = (taken_rotation, view.rotation.as_mut()) {
@@ -1400,14 +1448,16 @@ impl PrecomputeTable {
                 &mut stores.rotation,
                 store,
                 |s| s.step() == step,
-                |s| s.holds(need),
+                |current, ours| current.holds(need) && current.contains(ours),
             );
         }
         if let (Some((first, last)), Some(store)) =
             (taken_space_weather, view.space_weather.as_mut())
         {
             match &stores.space_weather {
-                Some(current) if current.holds(first, last) => *store = Arc::clone(current),
+                Some(current) if current.holds(first, last) && current.contains(store) => {
+                    *store = Arc::clone(current)
+                }
                 _ => stores.space_weather = Some(Arc::clone(store)),
             }
         }
@@ -1664,6 +1714,17 @@ impl SpaceWeatherStore {
     /// - `bool`: `true` when no day in `first..=last` is missing
     pub(crate) fn holds(&self, first: i64, last: i64) -> bool {
         (first..=last).all(|day| self.days.contains_key(&day))
+    }
+
+    /// Whether the store holds every day another store holds.
+    ///
+    /// # Arguments
+    /// - `other`: Store to compare with
+    ///
+    /// # Returns
+    /// - `bool`: `true` when `other` holds no day this store lacks
+    pub(crate) fn contains(&self, other: &SpaceWeatherStore) -> bool {
+        other.days.keys().all(|day| self.days.contains_key(day))
     }
 
     /// Read the global provider for every day in a range not yet stored.
@@ -2902,6 +2963,41 @@ mod tests {
             sun_coverage
         );
         assert!(again.covers_span(t0, t0 + 3600.0));
+    }
+
+    #[test]
+    #[parallel]
+    fn test_reinstall_store_keeps_wider_store() {
+        setup_global_test_eop();
+        let t0 = grid_anchor() + 600.0 * 40000.0 + 300.0;
+        let need = NodeRange::bracketing(600.0, t0, t0 + 1200.0);
+        let wide_need = NodeRange::bracketing(600.0, t0 - 3000.0, t0 + 1200.0);
+        let mut narrow = RotationStore::new(600.0);
+        narrow.ensure(need);
+        let mut wide = RotationStore::new(600.0);
+        wide.ensure(wide_need);
+        let (narrow, wide) = (Arc::new(narrow), Arc::new(wide));
+        let keep = |current: &RotationStore, ours: &RotationStore| {
+            current.holds(need) && current.contains(ours)
+        };
+
+        let mut stores = vec![Arc::clone(&narrow)];
+        let mut ours = Arc::clone(&wide);
+        reinstall_store(&mut stores, &mut ours, |s| s.step() == 600.0, keep);
+        assert!(Arc::ptr_eq(&stores[0], &wide));
+        assert!(Arc::ptr_eq(&ours, &wide));
+
+        let mut stores = vec![Arc::clone(&wide)];
+        let mut ours = Arc::clone(&narrow);
+        reinstall_store(&mut stores, &mut ours, |s| s.step() == 600.0, keep);
+        assert!(Arc::ptr_eq(&stores[0], &wide));
+        assert!(Arc::ptr_eq(&ours, &wide));
+
+        let mut stores = Vec::new();
+        let mut ours = Arc::clone(&narrow);
+        reinstall_store(&mut stores, &mut ours, |s| s.step() == 600.0, keep);
+        assert_eq!(stores.len(), 1);
+        assert!(Arc::ptr_eq(&stores[0], &narrow));
     }
 
     #[test]

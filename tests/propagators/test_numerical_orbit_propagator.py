@@ -6872,7 +6872,7 @@ def test_precompute_invalid_step_raises():
         _precompute_propagator(PrecomputeConfig(frame_rotation_step=0.0))
 
 
-def test_precompute_key_none_for_non_earth_or_era_only(naif_cache_setup):
+def test_precompute_needs_none_for_non_earth_or_era_only(naif_cache_setup):
     epoch = Epoch.from_datetime(2024, 1, 1, 12, 0, 0.0, 0.0, TimeSystem.UTC)
     oe = np.array([R_EARTH + 500e3, 0.001, 97.8, 15.0, 30.0, 45.0])
     earth_state = state_koe_to_eci(oe, AngleFormat.DEGREES)

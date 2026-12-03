@@ -1881,13 +1881,9 @@ impl PrecomputeView {
     ///
     /// # Returns
     /// - `bool`: `true` when no store needs extending to cover the span
+    #[cfg(test)]
     pub(crate) fn covers_span(&self, start: Epoch, end: Epoch) -> bool {
-        self.rotation
-            .as_ref()
-            .is_none_or(|(store, interp)| store.holds(interp.span(store.step(), start, end)))
-            && self.ephemeris.iter().all(|store| {
-                store.holds(self.ephemeris_interpolator.span(store.step(), start, end))
-            })
+        self.covers_nodes(start, end)
             && self.space_weather.as_ref().is_none_or(|store| {
                 let (first, last) = SpaceWeatherStore::day_range(start, end);
                 store.holds(first, last)
@@ -1903,7 +1899,22 @@ impl PrecomputeView {
     /// - `bool`: `true` when each store holds the nodes its interpolation method reads for
     ///   queries in the grid interval containing `epoch`
     pub(crate) fn covers(&self, epoch: Epoch) -> bool {
-        self.covers_span(epoch, epoch)
+        self.covers_nodes(epoch, epoch)
+            && self.space_weather.as_ref().is_none_or(|store| {
+                let (first, last) = SpaceWeatherStore::day_range_at(epoch);
+                store.holds(first, last)
+            })
+    }
+
+    /// Whether the frame-rotation and ephemeris stores hold the nodes their
+    /// interpolation methods read for queries in the span between two epochs.
+    fn covers_nodes(&self, start: Epoch, end: Epoch) -> bool {
+        self.rotation
+            .as_ref()
+            .is_none_or(|(store, interp)| store.holds(interp.span(store.step(), start, end)))
+            && self.ephemeris.iter().all(|store| {
+                store.holds(self.ephemeris_interpolator.span(store.step(), start, end))
+            })
     }
 
     /// GCRF to ITRF rotation from the frame-rotation store.
@@ -2047,12 +2058,29 @@ impl SpaceWeatherStore {
     /// # Returns
     /// - `(i64, i64)`: First and last UT1 day (MJD floor), inclusive
     pub(crate) fn day_range(start: Epoch, end: Epoch) -> (i64, i64) {
-        let a = start.mjd_as_time_system(TimeSystem::UT1);
-        let b = end.mjd_as_time_system(TimeSystem::UT1);
-        (
-            a.min(b).floor() as i64 - SPACE_WEATHER_HISTORY_DAYS,
-            a.max(b).floor() as i64,
-        )
+        let a = Self::ut1_day(start);
+        let b = Self::ut1_day(end);
+        (a.min(b) - SPACE_WEATHER_HISTORY_DAYS, a.max(b))
+    }
+
+    /// UT1 days NRLMSISE-00 reads for evaluations at an epoch.
+    ///
+    /// Equal to [`SpaceWeatherStore::day_range`] with both ends at `epoch`,
+    /// with one UT1 conversion.
+    ///
+    /// # Arguments
+    /// - `epoch`: Epoch of the evaluation
+    ///
+    /// # Returns
+    /// - `(i64, i64)`: First and last UT1 day (MJD floor), inclusive
+    pub(crate) fn day_range_at(epoch: Epoch) -> (i64, i64) {
+        let day = Self::ut1_day(epoch);
+        (day - SPACE_WEATHER_HISTORY_DAYS, day)
+    }
+
+    /// UT1 day (MJD floor) containing an epoch.
+    fn ut1_day(epoch: Epoch) -> i64 {
+        epoch.mjd_as_time_system(TimeSystem::UT1).floor() as i64
     }
 
     /// Whether every day in a range is stored.
@@ -3838,6 +3866,18 @@ mod tests {
         let e = Epoch::from_mjd(60384.25, TimeSystem::UT1);
         assert_eq!(SpaceWeatherStore::day_range(e, e + 86400.0), (60381, 60385));
         assert_eq!(SpaceWeatherStore::day_range(e + 86400.0, e), (60381, 60385));
+    }
+
+    #[test]
+    #[parallel]
+    fn test_SpaceWeatherStore_day_range_at_matches_day_range() {
+        setup_global_test_eop();
+        for epoch in space_weather_bin_epochs(60384.0) {
+            assert_eq!(
+                SpaceWeatherStore::day_range_at(epoch),
+                SpaceWeatherStore::day_range(epoch, epoch)
+            );
+        }
     }
 
     #[test]

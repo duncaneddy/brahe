@@ -182,10 +182,11 @@ pub fn par_propagate_to_d<'a, P: DStatePropagator + Send + 'static>(
 /// force models need, and the span the table must cover.
 struct PrecomputeGroup {
     table: PrecomputeTable,
-    needs: Vec<PrecomputeNeeds>,
-    start: Epoch,
-    end: Epoch,
-    members: Vec<Arc<PrecomputeHandle>>,
+    /// Each distinct set of inputs the members need, with the union of the
+    /// spans of the members needing it.
+    needs: Vec<(PrecomputeNeeds, Epoch, Epoch)>,
+    /// Each member with its own span.
+    members: Vec<(Arc<PrecomputeHandle>, Epoch, Epoch)>,
 }
 
 /// Share precomputed-input tables across propagators about to be propagated
@@ -195,13 +196,14 @@ struct PrecomputeGroup {
 /// left unchanged. Every other propagator reading a table created for it
 /// switches to the table of the first such propagator and keeps it afterwards;
 /// a propagator reading a user-passed table keeps that table. Propagators are
-/// then grouped by table. For each group, the table is extended, for each
-/// distinct set of inputs its members need, over the span from the earliest to
-/// the latest of the members' current epochs and `target_epoch`, computing
-/// missing nodes in parallel on the brahe thread pool. Every member then
-/// refreshes its view over that span, so propagating a member within the span
-/// reads the shared stores without extending them. Members with different force
-/// models share the stores their models have in common.
+/// then grouped by table. For each group, the table is extended once for each
+/// distinct set of inputs its members need, over the union of the spans (from
+/// the current epoch to `target_epoch`) of the members needing those inputs,
+/// computing missing nodes in parallel on the brahe thread pool. Every member
+/// then refreshes its view over its own span, so propagating it reads the
+/// shared stores without extending them. Members with different force models
+/// share the stores their models have in common, and no store is extended over
+/// a span only a member with another force model propagates through.
 ///
 /// No events are processed here, so a propagator that an event stops at or
 /// after its current epoch still contributes its span, and an EOP or SPICE
@@ -243,36 +245,42 @@ pub(crate) fn share_precomputed_inputs<'a>(
         } else {
             (target_epoch, epoch)
         };
-        match groups.iter_mut().find(|group| group.table.ptr_eq(&table)) {
-            Some(group) => {
-                if start < group.start {
-                    group.start = start;
-                }
-                if end > group.end {
-                    group.end = end;
-                }
-                if !group.needs.contains(handle.needs()) {
-                    group.needs.push(handle.needs().clone());
-                }
-                group.members.push(Arc::clone(handle));
+        let group = match groups.iter().position(|group| group.table.ptr_eq(&table)) {
+            Some(i) => &mut groups[i],
+            None => {
+                groups.push(PrecomputeGroup {
+                    table,
+                    needs: Vec::new(),
+                    members: Vec::new(),
+                });
+                groups.last_mut().expect("group was just pushed")
             }
-            None => groups.push(PrecomputeGroup {
-                table,
-                needs: vec![handle.needs().clone()],
-                start,
-                end,
-                members: vec![Arc::clone(handle)],
-            }),
+        };
+        match group
+            .needs
+            .iter_mut()
+            .find(|(needs, _, _)| needs == handle.needs())
+        {
+            Some((_, needs_start, needs_end)) => {
+                if start < *needs_start {
+                    *needs_start = start;
+                }
+                if end > *needs_end {
+                    *needs_end = end;
+                }
+            }
+            None => group.needs.push((handle.needs().clone(), start, end)),
         }
+        group.members.push((Arc::clone(handle), start, end));
     }
     for group in &groups {
-        for needs in &group.needs {
-            group.table.view(needs, group.start, group.end)?;
+        for (needs, start, end) in &group.needs {
+            group.table.view(needs, *start, *end)?;
         }
     }
     for group in groups {
-        for handle in group.members {
-            handle.refresh(group.start, group.end)?;
+        for (handle, start, end) in group.members {
+            handle.refresh(start, end)?;
         }
     }
     Ok(())
@@ -1209,6 +1217,67 @@ mod tests {
             assert_eq!(par.current_epoch(), first + 60.0);
             assert_eq!(ser.current_epoch(), first + 60.0);
             assert_eq!(par.current_state(), ser.current_state());
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_par_propagate_to_d_precompute_spans_per_needs() {
+        // de440s ends on 2150-01-22. The Sun member's span lies inside it and
+        // the rotation-only member's span reaches past it; the two share one
+        // table, and the Sun store must cover only the Sun member's span.
+        setup_global_test_eop();
+        crate::utils::testing::setup_global_test_spice();
+        let target = Epoch::from_datetime(2150, 1, 21, 0, 0, 0.0, 0.0, TimeSystem::UTC);
+        let build = || -> Vec<DNumericalOrbitPropagator> {
+            let oe = na::Vector6::new(R_EARTH + 500e3, 0.001, 97.8, 15.0, 30.0, 45.0);
+            let state = state_koe_to_eci(oe, AngleFormat::Degrees);
+            let sun = DNumericalOrbitPropagator::new(
+                target - 3600.0,
+                DVector::from_column_slice(state.as_slice()),
+                precompute_rk4_30s(),
+                ForceModelConfig {
+                    third_body: Some(vec![
+                        crate::propagators::force_model_config::ThirdBody::Sun.into(),
+                    ]),
+                    precompute: Some(PrecomputeConfig {
+                        frame_rotation_step: None,
+                        ..PrecomputeConfig::default()
+                    }),
+                    ..ForceModelConfig::earth_gravity()
+                },
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            vec![
+                sun,
+                precompute_prop(target + 3.0 * 86400.0, rotation_step(600.0)),
+            ]
+        };
+        let mut parallel_props = build();
+        let mut serial_props = build();
+
+        par_propagate_to_d(&mut parallel_props, target).unwrap();
+        for prop in &mut serial_props {
+            prop.propagate_to(target).unwrap();
+        }
+
+        let table = parallel_props[0].precompute_handle().unwrap().table();
+        assert!(
+            parallel_props[1]
+                .precompute_handle()
+                .unwrap()
+                .table()
+                .ptr_eq(&table)
+        );
+        for (par, ser) in parallel_props.iter().zip(&serial_props) {
+            assert_eq!(par.current_epoch(), target);
+            for (a, b) in par.current_state().iter().zip(ser.current_state().iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
         }
     }
 

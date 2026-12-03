@@ -1201,6 +1201,8 @@ impl PrecomputeNeeds {
 /// `Arc` and is copied on write.
 #[derive(Default)]
 struct TableStores {
+    /// Number of times the table was cleared.
+    generation: u64,
     rotation: Vec<Arc<RotationStore>>,
     ephemeris: Vec<Arc<EphemerisStore>>,
     space_weather: Option<Arc<SpaceWeatherStore>>,
@@ -1434,9 +1436,12 @@ fn reinstall_store<S: MergeStore>(
 ///
 /// The taken stores live in `view` at the recorded positions. They are
 /// returned to the table by [`Checkout::finish`], or on drop when node
-/// computation panics, so no store is lost.
+/// computation panics, so no store is lost. Stores taken before the table was
+/// cleared are not returned; the view keeps them.
 struct Checkout<'a> {
     table: &'a PrecomputeTable,
+    /// Table generation the stores were taken from.
+    generation: u64,
     view: Option<PrecomputeView>,
     /// Position in the view and span to hold of each taken ephemeris store.
     ephemeris: Vec<(usize, NodeRange)>,
@@ -1446,10 +1451,101 @@ struct Checkout<'a> {
     space_weather: Option<(i64, i64)>,
 }
 
-impl Checkout<'_> {
+impl<'a> Checkout<'a> {
+    /// Snapshot the stores a force model needs, taking out of the table each
+    /// store that does not hold its span.
+    ///
+    /// # Arguments
+    /// - `table`: Table to read
+    /// - `needs`: Inputs the force model reads
+    /// - `start`: One end of the span
+    /// - `end`: The other end of the span
+    ///
+    /// # Returns
+    /// - `Checkout`: The view and the stores taken for extension
+    fn begin(
+        table: &'a PrecomputeTable,
+        needs: &PrecomputeNeeds,
+        start: Epoch,
+        end: Epoch,
+    ) -> Self {
+        let days = needs
+            .space_weather
+            .then(|| SpaceWeatherStore::day_range(start, end));
+        let mut stores = table.stores();
+        let mut checkout = Checkout {
+            table,
+            generation: stores.generation,
+            view: None,
+            ephemeris: Vec::new(),
+            rotation: None,
+            space_weather: None,
+        };
+        let mut view = stores.snapshot(needs);
+        for (i, store) in view.ephemeris.iter_mut().enumerate() {
+            let need = view.ephemeris_interpolator.span(store.step(), start, end);
+            if !store.holds(need) {
+                let (query, step, derivatives) =
+                    (store.query().clone(), store.step(), store.derivatives());
+                if let Some(owned) = take_store(&mut stores.ephemeris, |s| {
+                    s.has_key(&query, step, derivatives)
+                }) {
+                    *store = owned;
+                }
+                checkout.ephemeris.push((i, need));
+            }
+        }
+        if let Some((store, interp)) = view.rotation.as_mut() {
+            let need = interp.span(store.step(), start, end);
+            if !store.holds(need) {
+                let step = store.step();
+                if let Some(owned) = take_store(&mut stores.rotation, |s| s.step() == step) {
+                    *store = owned;
+                }
+                checkout.rotation = Some(need);
+            }
+        }
+        if let (Some(store), Some((first, last))) = (view.space_weather.as_mut(), days)
+            && !store.holds(first, last)
+        {
+            if let Some(owned) = stores.space_weather.take() {
+                *store = owned;
+            }
+            checkout.space_weather = Some((first, last));
+        }
+        checkout.view = Some(view);
+        checkout
+    }
+
+    /// Compute the missing nodes of the taken stores.
+    ///
+    /// Called without the table lock held.
+    ///
+    /// # Returns
+    /// - `Result<(), BraheError>`: The first ephemeris query error; the remaining stores are
+    ///   then left unextended
+    fn extend(&mut self) -> Result<(), BraheError> {
+        let Some(view) = self.view.as_mut() else {
+            return Ok(());
+        };
+        for &(i, need) in &self.ephemeris {
+            Arc::make_mut(&mut view.ephemeris[i]).ensure(need)?;
+        }
+        if let (Some(need), Some((store, _))) = (self.rotation, view.rotation.as_mut()) {
+            Arc::make_mut(store).ensure(need);
+        }
+        if let (Some((first, last)), Some(store)) =
+            (self.space_weather, view.space_weather.as_mut())
+        {
+            Arc::make_mut(store).ensure(first, last);
+        }
+        Ok(())
+    }
+
     /// Return the taken stores to the table.
     ///
-    /// Each view slot is set to the store the table holds afterwards.
+    /// Each view slot is set to the store the table holds afterwards. Nothing
+    /// is returned when the table was cleared since [`Checkout::begin`].
     fn reinstall(&mut self) {
         let Some(view) = self.view.as_mut() else {
             return;
@@ -1458,6 +1554,9 @@ impl Checkout<'_> {
             return;
         }
         let mut stores = self.table.stores();
+        if stores.generation != self.generation {
+            return;
+        }
         for &(i, need) in &self.ephemeris {
             let store = &mut view.ephemeris[i];
             let (query, step, derivatives) =
@@ -1532,9 +1631,16 @@ impl PrecomputeTable {
     ///
     /// Views built earlier keep their snapshots, which remain valid; the next
     /// [`PrecomputeTable::view`] recreates and refills the stores it needs.
+    /// Stores a view took out to extend before the call are not returned to
+    /// the table.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn clear(&self) {
-        *self.stores() = TableStores::default();
+        let mut stores = self.stores();
+        let generation = stores.generation + 1;
+        *stores = TableStores {
+            generation,
+            ..TableStores::default()
+        };
     }
 
     /// Whether two handles share the same stores.
@@ -1560,7 +1666,8 @@ impl PrecomputeTable {
     /// wider is kept, overlapping or adjacent stores are merged, and of two
     /// disjoint stores the one holding the span is kept. Stores taken out are
     /// returned to the table on error and when node computation panics, in
-    /// whatever state they reached; no node is computed while the lock is held.
+    /// whatever state they reached, unless the table was cleared meanwhile; no
+    /// node is computed while the lock is held.
     ///
     /// # Arguments
     /// - `needs`: Inputs the force model reads
@@ -1576,79 +1683,10 @@ impl PrecomputeTable {
         start: Epoch,
         end: Epoch,
     ) -> Result<PrecomputeView, BraheError> {
-        let days = needs
-            .space_weather
-            .then(|| SpaceWeatherStore::day_range(start, end));
-        let mut checkout = Checkout {
-            table: self,
-            view: None,
-            ephemeris: Vec::new(),
-            rotation: None,
-            space_weather: None,
-        };
-        {
-            let mut stores = self.stores();
-            let mut view = stores.snapshot(needs);
-            for (i, store) in view.ephemeris.iter_mut().enumerate() {
-                let need = view.ephemeris_interpolator.span(store.step(), start, end);
-                if !store.holds(need) {
-                    let (query, step, derivatives) =
-                        (store.query().clone(), store.step(), store.derivatives());
-                    if let Some(owned) = take_store(&mut stores.ephemeris, |s| {
-                        s.has_key(&query, step, derivatives)
-                    }) {
-                        *store = owned;
-                    }
-                    checkout.ephemeris.push((i, need));
-                }
-            }
-            if let Some((store, interp)) = view.rotation.as_mut() {
-                let need = interp.span(store.step(), start, end);
-                if !store.holds(need) {
-                    let step = store.step();
-                    if let Some(owned) = take_store(&mut stores.rotation, |s| s.step() == step) {
-                        *store = owned;
-                    }
-                    checkout.rotation = Some(need);
-                }
-            }
-            if let (Some(store), Some((first, last))) = (view.space_weather.as_mut(), days)
-                && !store.holds(first, last)
-            {
-                if let Some(owned) = stores.space_weather.take() {
-                    *store = owned;
-                }
-                checkout.space_weather = Some((first, last));
-            }
-            checkout.view = Some(view);
-        }
-
-        let mut error = None;
-        if let Some(view) = checkout.view.as_mut() {
-            for &(i, need) in &checkout.ephemeris {
-                if let Err(e) = Arc::make_mut(&mut view.ephemeris[i]).ensure(need) {
-                    error = Some(e);
-                    break;
-                }
-            }
-            if error.is_none() {
-                if let (Some(need), Some((store, _))) = (checkout.rotation, view.rotation.as_mut())
-                {
-                    Arc::make_mut(store).ensure(need);
-                }
-                if let (Some((first, last)), Some(store)) =
-                    (checkout.space_weather, view.space_weather.as_mut())
-                {
-                    Arc::make_mut(store).ensure(first, last);
-                }
-            }
-        }
-
+        let mut checkout = Checkout::begin(self, needs, start, end);
+        let result = checkout.extend();
         let view = checkout.finish();
-        match error {
-            Some(e) => Err(e),
-            None => Ok(view),
-        }
+        result.map(|()| view)
     }
 
     /// View of the stores a force model needs as the table currently holds
@@ -3255,6 +3293,47 @@ mod tests {
         assert!(kept.holds(60390, 60392));
         assert!(!kept.holds(60384, 60389));
         assert_eq!(kept.day(60381), current.day(60381));
+    }
+
+    #[test]
+    #[parallel]
+    fn test_Checkout_from_before_clear_not_reinstalled() {
+        setup_global_test_eop();
+        let needs = PrecomputeNeeds {
+            rotation: Some((600.0, InterpolationMethod::Linear)),
+            ephemeris: None,
+            space_weather: false,
+        };
+        let table = PrecomputeTable::new();
+        let t0 = grid_anchor() + 600.0 * 40000.0 + 300.0;
+        table.view(&needs, t0, t0 + 3600.0).unwrap();
+
+        let mut checkout = Checkout::begin(&table, &needs, t0, t0 + 7200.0);
+        assert_eq!(table.store_counts(), (0, 0, false));
+        table.clear();
+        checkout.extend().unwrap();
+        let view = checkout.finish();
+        assert!(view.covers_span(t0, t0 + 7200.0));
+        assert_eq!(table.store_counts(), (0, 0, false));
+
+        let stale = Checkout::begin(&table, &needs, t0, t0 + 7200.0);
+        let taken = Arc::clone(
+            stale
+                .view
+                .as_ref()
+                .and_then(|v| v.rotation_store())
+                .unwrap(),
+        );
+        table.clear();
+        let fresh = table.view(&needs, t0, t0 + 600.0).unwrap();
+        drop(stale);
+        let current = table.snapshot(&needs);
+        assert!(Arc::ptr_eq(
+            current.rotation_store().unwrap(),
+            fresh.rotation_store().unwrap()
+        ));
+        assert!(!Arc::ptr_eq(current.rotation_store().unwrap(), &taken));
+        assert_eq!(current.rotation_coverage(), fresh.rotation_coverage());
     }
 
     #[test]

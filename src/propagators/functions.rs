@@ -3,12 +3,10 @@
  */
 
 use std::any::Any;
-use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use crate::propagators::DNumericalOrbitPropagator;
-use crate::propagators::dnumerical_orbit_propagator::PrecomputeHandle;
 use crate::propagators::precomputed_inputs::{PrecomputeNeeds, PrecomputeTable};
 use crate::propagators::traits::{DStatePropagator, SStatePropagator};
 use crate::time::Epoch;
@@ -189,8 +187,6 @@ struct PrecomputeGroup {
     /// Each distinct set of inputs the members need, with the union of the
     /// spans of the members needing it.
     needs: Vec<(PrecomputeNeeds, Epoch, Epoch)>,
-    /// Each member with its own span.
-    members: Vec<(Arc<PrecomputeHandle>, Epoch, Epoch)>,
 }
 
 /// Share precomputed-input tables across propagators about to be propagated
@@ -203,9 +199,8 @@ struct PrecomputeGroup {
 /// then grouped by table. For each group, the table is extended once for each
 /// distinct set of inputs its members need, over the union of the spans (from
 /// the current epoch to `target_epoch`) of the members needing those inputs,
-/// computing missing nodes in parallel on the brahe thread pool. Every member
-/// then reads the table over its own span, so propagating it does not extend
-/// the shared stores. Members without a user table have already adopted the
+/// computing missing nodes in parallel on the brahe thread pool, so
+/// propagating a member does not extend the shared stores. Members without a user table have already adopted the
 /// common table when an error is returned. Members with different force models
 /// share the stores their models have in common, and no store is extended over
 /// a span only a member with another force model propagates through.
@@ -222,7 +217,7 @@ struct PrecomputeGroup {
 ///
 /// # Returns
 ///
-/// `Ok(())` once every member's view covers its group's span, or the first
+/// `Ok(())` once every group's table covers its members' spans, or the first
 /// error raised while evaluating a table node.
 pub(crate) fn share_precomputed_inputs<'a>(
     propagators: impl IntoIterator<Item = &'a mut DNumericalOrbitPropagator>,
@@ -256,7 +251,6 @@ pub(crate) fn share_precomputed_inputs<'a>(
                 groups.push(PrecomputeGroup {
                     table,
                     needs: Vec::new(),
-                    members: Vec::new(),
                 });
                 groups.last_mut().expect("group was just pushed")
             }
@@ -276,16 +270,10 @@ pub(crate) fn share_precomputed_inputs<'a>(
             }
             None => group.needs.push((handle.needs().clone(), start, end)),
         }
-        group.members.push((Arc::clone(handle), start, end));
     }
     for group in &groups {
         for (needs, start, end) in &group.needs {
             group.table.view(needs, *start, *end)?;
-        }
-    }
-    for group in groups {
-        for (handle, start, end) in group.members {
-            handle.refresh(start, end)?;
         }
     }
     Ok(())
@@ -310,6 +298,7 @@ mod tests {
     use crate::{R_EARTH, state_koe_to_eci};
     use nalgebra as na;
     use serial_test::{parallel, serial};
+    use std::sync::Arc;
 
     #[test]
     #[parallel]

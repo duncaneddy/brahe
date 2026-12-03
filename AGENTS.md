@@ -53,7 +53,7 @@ Check src/* for existing code patterns and functions before writing new code. Bi
 
 ## Docstrings (CRITICAL)
 Every new/modified function MUST have complete docs:
-- **Rust**: rustdoc with `# Arguments` (include units), `# Returns`, `# Examples`
+- **Rust**: rustdoc with `# Arguments` (include units), `# Returns`, `# Examples`. For crate-internal items (`pub(crate)` or private), `# Examples` is encouraged but not required
 - **Python bindings** (`src/pymodule/*.rs`): Google-style with `Args`, `Returns`, `Example`
 - **CRITICAL return type format**: Must be `Type: Description` — parser breaks without type prefix
 

@@ -15694,7 +15694,7 @@ mod tests {
 
     /// Stores the table of a propagator with precomputed inputs holds for its
     /// force model.
-    fn precompute_view(prop: &DNumericalOrbitPropagator) -> Arc<PrecomputeView> {
+    fn table_stores(prop: &DNumericalOrbitPropagator) -> Arc<PrecomputeView> {
         let handle = prop.precompute_handle().unwrap();
         Arc::new(handle.table().snapshot(handle.needs()))
     }
@@ -15835,7 +15835,7 @@ mod tests {
         let da = (a_on - a_off).norm();
         println!("initial acceleration on-vs-off difference: {da:.3e} m/s^2");
         assert!(da < 1e-12, "initial acceleration difference {da} m/s^2");
-        assert!(precompute_view(&on).rotation_nodes_computed() > 0);
+        assert!(table_stores(&on).rotation_nodes_computed() > 0);
 
         let variational_config = NumericalPropagationConfig {
             variational: VariationalConfig {
@@ -15904,10 +15904,10 @@ mod tests {
             NumericalPropagationConfig::default(),
             Some(precompute_rotation_only()),
         );
-        assert_eq!(precompute_view(&prop).rotation_nodes_computed(), 0);
+        assert_eq!(table_stores(&prop).rotation_nodes_computed(), 0);
         let t0 = prop.initial_epoch();
         prop.propagate_to(t0 + 300.0).unwrap();
-        let n = precompute_view(&prop).rotation_nodes_computed();
+        let n = table_stores(&prop).rotation_nodes_computed();
         assert!(n > 0 && n <= 2, "computed {n} nodes");
     }
 
@@ -15922,9 +15922,9 @@ mod tests {
         for _ in 0..144 {
             prop.step_by(60.0).unwrap();
         }
-        let coverage = precompute_view(&prop).rotation_coverage().unwrap();
+        let coverage = table_stores(&prop).rotation_coverage().unwrap();
         let len = (coverage.k_max - coverage.k_min + 1) as usize;
-        assert_eq!(precompute_view(&prop).rotation_nodes_computed(), len);
+        assert_eq!(table_stores(&prop).rotation_nodes_computed(), len);
         let expected = NodeRange::bracketing(
             600.0,
             prop.initial_epoch(),
@@ -15945,7 +15945,7 @@ mod tests {
         prop.add_event_detector(Box::new(DTimeEvent::new(t0, "Stop").set_terminal()));
         prop.propagate_to(t0 + 86400.0).unwrap();
         assert!(prop.terminated());
-        assert_eq!(precompute_view(&prop).rotation_nodes_computed(), 0);
+        assert_eq!(table_stores(&prop).rotation_nodes_computed(), 0);
     }
 
     #[test]
@@ -15961,7 +15961,7 @@ mod tests {
         prop.step_by(3600.0).unwrap();
         assert!(prop.terminated());
         assert_eq!(prop.current_epoch(), t0);
-        assert_eq!(precompute_view(&prop).rotation_nodes_computed(), 0);
+        assert_eq!(table_stores(&prop).rotation_nodes_computed(), 0);
     }
 
     #[test]
@@ -15976,24 +15976,24 @@ mod tests {
         second.precompute_handle().unwrap().set_table(table.clone());
 
         first.ensure_precomputed(t0, t0 + 3600.0).unwrap();
-        let shared = Arc::clone(precompute_view(&first).rotation_store().unwrap());
+        let shared = Arc::clone(table_stores(&first).rotation_store().unwrap());
         let computed = shared.nodes_computed;
         second.ensure_precomputed(t0, t0 + 3600.0).unwrap();
         assert!(Arc::ptr_eq(
-            precompute_view(&second).rotation_store().unwrap(),
+            table_stores(&second).rotation_store().unwrap(),
             &shared
         ));
-        assert_eq!(precompute_view(&second).rotation_nodes_computed(), computed);
+        assert_eq!(table_stores(&second).rotation_nodes_computed(), computed);
 
         first.propagate_to(t0 + 1800.0).unwrap();
         assert!(
-            Arc::ptr_eq(precompute_view(&first).rotation_store().unwrap(), &shared),
+            Arc::ptr_eq(table_stores(&first).rotation_store().unwrap(), &shared),
             "a covered span must not replace the shared store"
         );
 
         first.ensure_precomputed(t0, t0 + 1800.0).unwrap();
         second.propagate_to(t0 + 86400.0).unwrap();
-        let extended = Arc::clone(precompute_view(&second).rotation_store().unwrap());
+        let extended = Arc::clone(table_stores(&second).rotation_store().unwrap());
         assert!(!Arc::ptr_eq(&extended, &shared));
         assert!(Arc::ptr_eq(
             first
@@ -16026,7 +16026,7 @@ mod tests {
         other_step.ensure_precomputed(t0, t0 + 3600.0).unwrap();
         assert_eq!(table.store_counts(), (2, 0, false));
         assert!(!Arc::ptr_eq(
-            precompute_view(&other_step).rotation_store().unwrap(),
+            table_stores(&other_step).rotation_store().unwrap(),
             &extended
         ));
 
@@ -16067,9 +16067,9 @@ mod tests {
         };
 
         prop.propagate_to(t0 + 3600.0).unwrap();
-        let before = store_ptrs(&precompute_view(&prop));
+        let before = store_ptrs(&table_stores(&prop));
         prop.propagate_to(t0 + 7200.0).unwrap();
-        let extended = precompute_view(&prop);
+        let extended = table_stores(&prop);
         assert_eq!(store_ptrs(&extended), before);
         assert!(extended.covers_span(t0, t0 + 7200.0));
 
@@ -16077,7 +16077,7 @@ mod tests {
         let held_coverage = held.rotation_coverage();
         drop(extended);
         prop.propagate_to(t0 + 10800.0).unwrap();
-        let copied = precompute_view(&prop);
+        let copied = table_stores(&prop);
         let (rotation, ephemeris) = store_ptrs(&copied);
         assert_ne!(rotation, before.0);
         assert_ne!(ephemeris, before.1);
@@ -16664,7 +16664,7 @@ mod tests {
             let on = run(Some(precompute_ephemeris_only()));
             let off = run(None);
 
-            let tabulated = precompute_view(&on)
+            let tabulated = table_stores(&on)
                 .ephemeris(&ChannelRole::ThirdBody(0), epoch + 1800.0)
                 .unwrap();
             assert_eq!(&tabulated[..3], &[20000.0e3, 0.0, 0.0]);
@@ -16908,13 +16908,13 @@ mod tests {
             None,
         )
         .unwrap();
-        let store = precompute_view(&prop);
+        let store = table_stores(&prop);
         let (first, last) = SpaceWeatherStore::day_range(epoch, epoch + 3600.0);
         assert!(!store.space_weather().unwrap().holds(first, first));
         assert!(!store.space_weather().unwrap().holds(last, last));
 
         prop.propagate_to(epoch + 3600.0).unwrap();
-        let store = precompute_view(&prop);
+        let store = table_stores(&prop);
         let sw = store.space_weather().unwrap();
         assert!(sw.holds(first, last));
         assert!(!sw.holds(first - 1, first - 1));
@@ -17074,7 +17074,7 @@ mod tests {
             ..PrecomputeConfig::default()
         };
         let counters = |prop: &DNumericalOrbitPropagator| {
-            let view = precompute_view(prop);
+            let view = table_stores(prop);
             (
                 view.rotation_nodes_computed(),
                 view.ephemeris_store(&ChannelRole::ThirdBody(0))
@@ -17096,8 +17096,8 @@ mod tests {
         second.propagate_to(target).unwrap();
         assert_eq!(counters(&second), filled);
         assert!(Arc::ptr_eq(
-            precompute_view(&second).rotation_store().unwrap(),
-            precompute_view(&first).rotation_store().unwrap()
+            table_stores(&second).rotation_store().unwrap(),
+            table_stores(&first).rotation_store().unwrap()
         ));
         assert_bitwise_equal(&second.current_state(), &first.current_state());
     }
@@ -17117,14 +17117,14 @@ mod tests {
 
         let mut sun_only = third_body_prop(&[ThirdBody::Sun], shared.clone());
         sun_only.propagate_to(t0 + 3600.0).unwrap();
-        let first_view = precompute_view(&sun_only);
+        let first_view = table_stores(&sun_only);
         let first_sun = Arc::clone(first_view.ephemeris_store(&sun).unwrap());
         let first_coverage = first_sun.coverage().unwrap();
         assert_eq!(table.store_counts(), (1, 1, false));
 
         let mut sun_moon = third_body_prop(&[ThirdBody::Sun, ThirdBody::Moon], shared);
         sun_moon.propagate_to(t0 + 7200.0).unwrap();
-        let second_view = precompute_view(&sun_moon);
+        let second_view = table_stores(&sun_moon);
         let second_sun = second_view.ephemeris_store(&sun).unwrap();
         let second_coverage = second_sun.coverage().unwrap();
         assert_eq!(second_coverage.k_min, first_coverage.k_min);
@@ -17176,7 +17176,7 @@ mod tests {
         assert_bitwise_equal(&backward.current_state(), &twin.current_state());
 
         let (first, last) = SpaceWeatherStore::day_range(t0 - 3600.0, t0 + 3600.0);
-        let view = precompute_view(&backward);
+        let view = table_stores(&backward);
         assert!(view.space_weather().unwrap().holds(first, last));
         assert!(view.covers_span(t0 - 3600.0, t0 + 3600.0));
     }
@@ -17194,7 +17194,7 @@ mod tests {
         };
         let windows = [(t0, t0 + 3600.0), (t0 + 3600.0, t0 + 7200.0)];
         let store_ptrs = |prop: &DNumericalOrbitPropagator| {
-            let view = precompute_view(prop);
+            let view = table_stores(prop);
             (
                 Arc::as_ptr(view.rotation_store().unwrap()),
                 Arc::as_ptr(view.ephemeris_store(&ChannelRole::ThirdBody(0)).unwrap()),
@@ -17209,12 +17209,12 @@ mod tests {
             let mut on_table = full_force_prop(start, state.clone(), shared.clone());
             let mut own = full_force_prop(start, state.clone(), PrecomputeConfig::default());
             if let Some(last) = retained.last() {
-                assert!(!precompute_view(last).covers_span(start, end));
+                assert!(!table_stores(last).covers_span(start, end));
             }
             on_table.propagate_to(end).unwrap();
             own.propagate_to(end).unwrap();
             assert_bitwise_equal(&on_table.current_state(), &own.current_state());
-            assert!(precompute_view(&on_table).covers_span(start, end));
+            assert!(table_stores(&on_table).covers_span(start, end));
             let current = store_ptrs(&on_table);
             if let Some(previous) = ptrs {
                 assert_eq!(current, previous, "a retained propagator pinned a store");

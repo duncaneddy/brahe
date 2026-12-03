@@ -1144,6 +1144,7 @@ pub fn _brahe(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyOceanTideConfig>()?;
     module.add_class::<PyPermanentTideConfig>()?;
     module.add_class::<PyTidesConfiguration>()?;
+    module.add_class::<PyPrecomputeTable>()?;
     module.add_class::<PyPrecomputeConfig>()?;
     module.add_class::<PyForceModelConfig>()?;
     module.add_class::<PyNumericalOrbitPropagator>()?;

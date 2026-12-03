@@ -37,6 +37,7 @@ This module provides:
 - PermanentTideConfig: Permanent (zero-frequency) tide handling
 - TidesConfiguration: Tidal correction configuration
 - PrecomputeConfig: Precomputed force-model input tables
+- PrecomputeTable: Shared table of precomputed inputs for many propagators
 
 **Functions:**
 - par_propagate_to: Propagate multiple propagators in parallel to a target epoch
@@ -68,6 +69,7 @@ from brahe._brahe import (
     ParameterSource,
     PermanentTideConfig,
     PrecomputeConfig,
+    PrecomputeTable,
     # Propagators
     SGPPropagator,
     SGPPropagatorBuilder,
@@ -105,6 +107,7 @@ __all__ = [
     "ParameterSource",
     "PermanentTideConfig",
     "PrecomputeConfig",
+    "PrecomputeTable",
     # Propagators
     "SGPPropagator",
     "SGPPropagatorBuilder",

@@ -4760,6 +4760,76 @@ impl PyTidesConfiguration {
     }
 }
 
+/// Shared table of precomputed force-model inputs.
+///
+/// Holds frame-rotation, ephemeris, and space-weather nodes on an absolute
+/// time grid. Propagators built from ``PrecomputeConfig`` objects whose
+/// ``table`` is the same table read and extend the same nodes: a propagator
+/// computes only the nodes no other propagator on the table has computed yet,
+/// and its results are bit-identical to those of a propagator with a private
+/// table. Nodes for different steps, interpolation methods, and ephemeris
+/// sources are held separately, so propagators with different force models
+/// can share one table and reuse the nodes their models have in common.
+///
+/// The table can be shared by propagators run in parallel threads.
+///
+/// Node values come from the global EOP provider, the global space-weather
+/// provider, and the loaded SPICE kernels at the time each node is computed.
+/// The table does not detect changes to them: call ``clear()`` after changing
+/// any of them.
+///
+/// Example:
+///     ```python
+///     import brahe as bh
+///
+///     table = bh.PrecomputeTable()
+///     config = bh.PrecomputeConfig(table=table)
+///     assert config.table is not None
+///
+///     table.clear()
+///     ```
+#[pyclass(module = "brahe._brahe", frozen, from_py_object)]
+#[pyo3(name = "PrecomputeTable")]
+#[derive(Clone)]
+pub struct PyPrecomputeTable {
+    pub table: propagators::PrecomputeTable,
+}
+
+#[pymethods]
+impl PyPrecomputeTable {
+    /// Create an empty shared precompute table.
+    ///
+    /// Returns:
+    ///     PrecomputeTable: Table holding no nodes.
+    #[new]
+    fn new() -> Self {
+        Self {
+            table: propagators::PrecomputeTable::new(),
+        }
+    }
+
+    /// Drop every node held by the table.
+    ///
+    /// Propagators holding this table repopulate it on their next
+    /// propagation. Call after changing the global EOP provider, the global
+    /// space-weather provider, or the loaded SPICE kernels.
+    ///
+    /// Example:
+    ///     ```python
+    ///     import brahe as bh
+    ///
+    ///     table = bh.PrecomputeTable()
+    ///     table.clear()
+    ///     ```
+    fn clear(&self) {
+        self.table.clear();
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{:?}", self.table)
+    }
+}
+
 /// Precomputed force-model input configuration.
 ///
 /// Tabulates inputs that depend only on time, once per propagator, and
@@ -4809,6 +4879,9 @@ impl PyTidesConfiguration {
 ///     ephemeris_interpolation (InterpolationMethod, optional): Interpolation of the
 ///         ephemeris channels. ``LINEAR``, ``lagrange(degree)`` with ``1 <= degree <= 15``,
 ///         or ``HERMITE_CUBIC``. Default is ``InterpolationMethod.LINEAR``.
+///     table (PrecomputeTable | None, optional): Shared table that every propagator built
+///         from this configuration reads and extends. None gives each propagator a private
+///         table. Ignored by equality comparison and not serialized. Default is None.
 ///
 /// Attributes:
 ///     frame_rotation_step (float or None): Node spacing of the frame-rotation table [s]
@@ -4817,6 +4890,7 @@ impl PyTidesConfiguration {
 ///     frame_rotation_interpolation (InterpolationMethod): Interpolation of the
 ///         frame-rotation table
 ///     ephemeris_interpolation (InterpolationMethod): Interpolation of the ephemeris table
+///     table (PrecomputeTable or None): Shared table, or None for a private table
 ///
 /// Example:
 ///     ```python
@@ -4849,13 +4923,14 @@ pub struct PyPrecomputeConfig {
 #[pymethods]
 impl PyPrecomputeConfig {
     #[new]
-    #[pyo3(signature = (frame_rotation_step=Some(600.0), ephemeris_step=Some(60.0), cache_space_weather=true, frame_rotation_interpolation=PyInterpolationMethod::linear(), ephemeris_interpolation=PyInterpolationMethod::linear()))]
+    #[pyo3(signature = (frame_rotation_step=Some(600.0), ephemeris_step=Some(60.0), cache_space_weather=true, frame_rotation_interpolation=PyInterpolationMethod::linear(), ephemeris_interpolation=PyInterpolationMethod::linear(), table=None))]
     fn new(
         frame_rotation_step: Option<f64>,
         ephemeris_step: Option<f64>,
         cache_space_weather: bool,
         frame_rotation_interpolation: PyInterpolationMethod,
         ephemeris_interpolation: PyInterpolationMethod,
+        table: Option<PyPrecomputeTable>,
     ) -> Self {
         Self {
             config: propagators::PrecomputeConfig {
@@ -4864,7 +4939,7 @@ impl PyPrecomputeConfig {
                 cache_space_weather,
                 frame_rotation_interpolation: frame_rotation_interpolation.method,
                 ephemeris_interpolation: ephemeris_interpolation.method,
-                table: None,
+                table: table.map(|t| t.table),
             },
         }
     }
@@ -4971,6 +5046,36 @@ impl PyPrecomputeConfig {
     #[setter]
     fn set_ephemeris_interpolation(&mut self, method: PyInterpolationMethod) {
         self.config.ephemeris_interpolation = method.method;
+    }
+
+    /// Get the shared precompute table.
+    ///
+    /// Returns:
+    ///     PrecomputeTable | None: Shared table referring to the same underlying
+    ///         nodes as the configuration, or None if each propagator builds a
+    ///         private table.
+    #[getter]
+    fn table(&self) -> Option<PyPrecomputeTable> {
+        self.config
+            .table
+            .clone()
+            .map(|table| PyPrecomputeTable { table })
+    }
+
+    /// Set the shared precompute table (None for a private table per propagator).
+    #[setter]
+    fn set_table(&mut self, table: Option<PyPrecomputeTable>) {
+        self.config.table = table.map(|t| t.table);
+    }
+
+    fn __richcmp__(&self, other: &Self, op: pyo3::basic::CompareOp) -> PyResult<bool> {
+        match op {
+            pyo3::basic::CompareOp::Eq => Ok(self.config == other.config),
+            pyo3::basic::CompareOp::Ne => Ok(self.config != other.config),
+            _ => Err(exceptions::PyNotImplementedError::new_err(
+                "PrecomputeConfig supports only == and !=",
+            )),
+        }
     }
 
     fn __repr__(&self) -> String {

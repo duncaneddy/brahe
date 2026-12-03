@@ -7449,6 +7449,61 @@ def test_precompute_shared_table_retained_advancing_windows_extend_in_place(
         retained.append(on_table)
 
 
+def _nrlmsise_drag_prop(precompute):
+    force_config = ForceModelConfig.earth_gravity()
+    force_config.drag = DragConfiguration(
+        model=AtmosphericModel.nrlmsise00(NRLMSISE00Config()),
+        area=ParameterSource.value(10.0),
+        cd=ParameterSource.value(2.2),
+    )
+    force_config.mass = ParameterSource.value(1000.0)
+    force_config.precompute = precompute
+    return NumericalOrbitPropagator(
+        _shared_table_epoch(),
+        _shared_table_state(),
+        _precompute_rk4_config(),
+        force_config,
+        None,
+    )
+
+
+def test_precompute_shared_table_clear_picks_up_provider_change(
+    restore_test_space_weather, sw_test_filepath
+):
+    set_global_space_weather_provider(
+        FileSpaceWeatherProvider.from_file(sw_test_filepath, "Hold")
+    )
+    target = _shared_table_epoch() + 3600.0
+    table = PrecomputeTable()
+
+    def space_weather_only(table=None):
+        return PrecomputeConfig(
+            frame_rotation_step=None,
+            ephemeris_step=None,
+            cache_space_weather=True,
+            table=table,
+        )
+
+    prop = _nrlmsise_drag_prop(space_weather_only(table))
+    prop.propagate_to(target)
+    before = prop.current_state()
+
+    set_global_space_weather_provider(
+        StaticSpaceWeatherProvider.from_values(6.0, 80.0, 250.0, 250.0, 200)
+    )
+    stale = _nrlmsise_drag_prop(space_weather_only(table))
+    stale.propagate_to(target)
+    assert np.array_equal(stale.current_state(), before)
+
+    table.clear()
+    prop.reset()
+    prop.propagate_to(target)
+    fresh = _nrlmsise_drag_prop(space_weather_only())
+    fresh.propagate_to(target)
+    assert not np.array_equal(fresh.current_state(), before)
+    assert np.array_equal(prop.current_state(), fresh.current_state())
+
+
 def test_precompute_shared_table_unused_when_nothing_applies(naif_cache_setup):
     t0 = _shared_table_epoch()
     table = PrecomputeTable()

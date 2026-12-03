@@ -244,6 +244,8 @@ pub(crate) struct PrecomputeHandle {
     table: Mutex<PrecomputeTable>,
     needs: PrecomputeNeeds,
     view: Mutex<Arc<PrecomputeView>>,
+    /// View holding no nodes, stored while a refresh builds the next view.
+    empty: Arc<PrecomputeView>,
 }
 
 impl PrecomputeHandle {
@@ -257,10 +259,12 @@ impl PrecomputeHandle {
     ///
     /// Handle whose view covers no epoch.
     fn new(needs: PrecomputeNeeds) -> Self {
+        let empty = Arc::new(PrecomputeView::empty(&needs));
         Self {
             table: Mutex::new(PrecomputeTable::new()),
-            view: Mutex::new(Arc::new(PrecomputeView::empty(&needs))),
+            view: Mutex::new(Arc::clone(&empty)),
             needs,
+            empty,
         }
     }
 
@@ -304,6 +308,11 @@ impl PrecomputeHandle {
 
     /// Build a view over the span between two epochs from the table and store it.
     ///
+    /// The current view is released first, so a store no other view holds is
+    /// extended in place. On error the stored view is the table's current
+    /// snapshot, which holds every node the released view held unless the
+    /// table was cleared.
+    ///
     /// # Arguments
     ///
     /// * `start` - One end of the span
@@ -318,9 +327,19 @@ impl PrecomputeHandle {
         end: Epoch,
     ) -> Result<Arc<PrecomputeView>, BraheError> {
         let table = self.table();
-        let view = Arc::new(table.view(&self.needs, start, end)?);
-        *self.view.lock().unwrap() = Arc::clone(&view);
-        Ok(view)
+        let released = std::mem::replace(&mut *self.view.lock().unwrap(), Arc::clone(&self.empty));
+        drop(released);
+        match table.view(&self.needs, start, end) {
+            Ok(view) => {
+                let view = Arc::new(view);
+                *self.view.lock().unwrap() = Arc::clone(&view);
+                Ok(view)
+            }
+            Err(e) => {
+                *self.view.lock().unwrap() = Arc::new(table.snapshot(&self.needs));
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1894,11 +1913,12 @@ impl DNumericalOrbitPropagator {
                 let inputs = match &precompute {
                     Some(handle) => {
                         let view = handle.view();
-                        Some(if view.covers(epoch) {
-                            view
+                        if view.covers(epoch) {
+                            Some(view)
                         } else {
-                            handle.refresh(epoch, epoch)?
-                        })
+                            drop(view);
+                            Some(handle.refresh(epoch, epoch)?)
+                        }
                     }
                     None => None,
                 };
@@ -15917,6 +15937,59 @@ mod tests {
 
         let without = precompute_prop(NumericalPropagationConfig::default(), None);
         assert!(without.precompute_handle().is_none());
+    }
+
+    #[test]
+    #[parallel]
+    fn test_precompute_private_extension_in_place() {
+        setup_global_test_eop();
+        crate::utils::testing::setup_global_test_spice();
+        let (t0, state) = precompute_test_epoch_state();
+        let mut prop = DNumericalOrbitPropagator::new(
+            t0,
+            state,
+            precompute_rk4_30s(),
+            ForceModelConfig {
+                third_body: Some(vec![ThirdBody::Sun.into()]),
+                precompute: Some(PrecomputeConfig {
+                    ephemeris_step: Some(60.0),
+                    ..precompute_rotation_only()
+                }),
+                ..ForceModelConfig::earth_gravity()
+            },
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let sun = ChannelRole::ThirdBody(0);
+        let store_ptrs = |view: &PrecomputeView| {
+            (
+                Arc::as_ptr(view.rotation_store().unwrap()),
+                Arc::as_ptr(view.ephemeris_store(&sun).unwrap()),
+            )
+        };
+
+        prop.propagate_to(t0 + 3600.0).unwrap();
+        let before = store_ptrs(&precompute_view(&prop));
+        prop.propagate_to(t0 + 7200.0).unwrap();
+        let extended = precompute_view(&prop);
+        assert_eq!(store_ptrs(&extended), before);
+        assert!(extended.covers_span(t0, t0 + 7200.0));
+
+        let held = Arc::clone(&extended);
+        let held_coverage = held.rotation_coverage();
+        drop(extended);
+        prop.propagate_to(t0 + 10800.0).unwrap();
+        let copied = precompute_view(&prop);
+        let (rotation, ephemeris) = store_ptrs(&copied);
+        assert_ne!(rotation, before.0);
+        assert_ne!(ephemeris, before.1);
+        assert!(copied.covers_span(t0, t0 + 10800.0));
+        assert_eq!(store_ptrs(&held), before);
+        assert_eq!(held.rotation_coverage(), held_coverage);
+        assert!(!held.covers(t0 + 10800.0));
     }
 
     #[test]

@@ -146,13 +146,20 @@ fn lerp(a: &SMatrix3, b: &SMatrix3, s: f64) -> SMatrix3 {
 /// [`interpolate_lagrange_svector`](crate::math::interpolation::interpolate_lagrange_svector)
 /// allocates and recomputes the weights on every call.
 #[derive(Debug, Clone)]
-struct GridInterpolator {
+pub(crate) struct GridInterpolator {
     method: InterpolationMethod,
     weights: Vec<f64>,
 }
 
 impl GridInterpolator {
-    fn new(method: InterpolationMethod) -> Self {
+    /// Create an interpolator.
+    ///
+    /// # Arguments
+    /// - `method`: Interpolation method
+    ///
+    /// # Returns
+    /// - `GridInterpolator`: Interpolator reading nodes as `method` prescribes
+    pub(crate) fn new(method: InterpolationMethod) -> Self {
         let weights = match method {
             InterpolationMethod::Lagrange { degree } => {
                 let mut weights = Vec::with_capacity(degree + 1);
@@ -168,6 +175,11 @@ impl GridInterpolator {
             _ => Vec::new(),
         };
         GridInterpolator { method, weights }
+    }
+
+    /// Interpolation method.
+    pub(crate) fn method(&self) -> InterpolationMethod {
+        self.method
     }
 
     /// Node offsets `(lo, hi)` from `k = floor(x)` that a query anywhere in
@@ -208,7 +220,7 @@ impl GridInterpolator {
     ///
     /// # Returns
     /// - `NodeRange`: [`NodeRange::bracketing`] widened by the interpolator's reach
-    fn span(&self, step: f64, start: Epoch, end: Epoch) -> NodeRange {
+    pub(crate) fn span(&self, step: f64, start: Epoch, end: Epoch) -> NodeRange {
         let (lo, hi) = self.reach();
         let bracket = NodeRange::bracketing(step, start, end);
         NodeRange {
@@ -390,45 +402,35 @@ impl<T> NodeStore<T> {
     }
 }
 
-/// Table of bias-precession-nutation and polar-motion matrices on the absolute
+/// Bias-precession-nutation and polar-motion matrices at nodes of the absolute
 /// grid. Earth rotation angle is always evaluated exactly at the query epoch.
 ///
-/// The matrices are interpolated elementwise with `Linear` or
-/// `Lagrange { degree }`.
+/// The store holds node values only. A reader supplies the [`GridInterpolator`]
+/// and so decides how the matrices are interpolated: elementwise with `Linear`
+/// or `Lagrange { degree }`.
 #[derive(Debug, Clone)]
-pub(crate) struct FrameRotationTable {
+pub(crate) struct RotationStore {
     store: NodeStore<(SMatrix3, SMatrix3)>,
-    interpolator: GridInterpolator,
     #[cfg(test)]
     pub(crate) nodes_computed: usize,
 }
 
-impl FrameRotationTable {
-    /// Create an empty table with linear interpolation.
+impl RotationStore {
+    /// Create an empty store.
     ///
     /// # Arguments
     /// - `step`: Grid spacing in seconds
     pub(crate) fn new(step: f64) -> Self {
-        FrameRotationTable {
+        RotationStore {
             store: NodeStore::new(step),
-            interpolator: GridInterpolator::new(InterpolationMethod::Linear),
             #[cfg(test)]
             nodes_computed: 0,
         }
     }
 
-    /// Set the interpolation method of an empty table.
-    ///
-    /// # Arguments
-    /// - `method`: `Linear` or `Lagrange { degree }` with `degree >= 1`; any other method
-    ///   interpolates linearly
-    ///
-    /// # Returns
-    /// - `FrameRotationTable`: The table using `method`
-    pub(crate) fn with_interpolation(mut self, method: InterpolationMethod) -> Self {
-        debug_assert!(self.store.nodes.is_empty());
-        self.interpolator = GridInterpolator::new(method);
-        self
+    /// Grid spacing in seconds.
+    pub(crate) fn step(&self) -> f64 {
+        self.store.step
     }
 
     /// Node range currently held, or `None` when empty.
@@ -437,23 +439,22 @@ impl FrameRotationTable {
         self.store.coverage()
     }
 
-    /// Nodes the table reads for queries between two epochs.
+    /// Whether the store holds every node of a range.
     ///
     /// # Arguments
-    /// - `start`: One end of the span
-    /// - `end`: The other end of the span
+    /// - `need`: Node range to check
     ///
     /// # Returns
-    /// - `NodeRange`: Nodes bracketing the span, widened by the interpolation method's reach
-    pub(crate) fn span(&self, start: Epoch, end: Epoch) -> NodeRange {
-        self.interpolator.span(self.store.step, start, end)
+    /// - `bool`: `true` when every node of `need` is held
+    pub(crate) fn holds(&self, need: NodeRange) -> bool {
+        self.store.holds(need)
     }
 
-    /// Extend the table to cover `need`, computing only missing nodes.
+    /// Extend the store to cover `need`, computing only missing nodes.
     ///
     /// Missing nodes are appended or prepended in place. When `need` is disjoint
     /// from the current coverage, the nodes in the gap are computed too and the
-    /// table stays contiguous, provided the gap is no longer than the current
+    /// store stays contiguous, provided the gap is no longer than the current
     /// coverage (both in nodes). A larger gap replaces the contents.
     ///
     /// # Arguments
@@ -473,13 +474,15 @@ impl FrameRotationTable {
     /// GCRF to ITRF rotation at an epoch.
     ///
     /// # Arguments
+    /// - `interp`: Interpolation of the node matrices; `Linear` or `Lagrange { degree }`, any
+    ///   other method interpolates linearly
     /// - `epoch`: Epoch to evaluate
     ///
     /// # Returns
     /// - `Option<SMatrix3>`: `PM * ERA(epoch) * BPN`, with `PM` and `BPN` interpolated, or
     ///   `None` when a node the interpolation reads is not held
-    pub(crate) fn rotation(&self, epoch: Epoch) -> Option<SMatrix3> {
-        let InterpolationMethod::Lagrange { degree } = self.interpolator.method else {
+    pub(crate) fn rotation(&self, interp: &GridInterpolator, epoch: Epoch) -> Option<SMatrix3> {
+        let InterpolationMethod::Lagrange { degree } = interp.method else {
             let ((bpn0, pm0), (bpn1, pm1), s) = self.store.bracket(epoch)?;
             return Some(lerp(pm0, pm1, s) * earth_rotation(epoch) * lerp(bpn0, bpn1, s));
         };
@@ -495,7 +498,7 @@ impl FrameRotationTable {
         let mut bpn = SMatrix3::zeros();
         let mut pm = SMatrix3::zeros();
         let mut den = 0.0;
-        for (j, c) in self.interpolator.lagrange_terms(u).enumerate() {
+        for (j, c) in interp.lagrange_terms(u).enumerate() {
             let (bpn_j, pm_j) = &nodes[i + j];
             bpn += bpn_j * c;
             pm += pm_j * c;
@@ -865,77 +868,61 @@ pub(crate) fn ephemeris_channels(cfg: &ForceModelConfig) -> Vec<(ChannelRole, Ch
     channels
 }
 
-/// Table of ephemeris channel values on the absolute grid.
+/// Values of one ephemeris query at nodes of the absolute grid.
 ///
-/// Each node stores the values of every channel back to back; channel `i`
-/// occupies `offsets[i]..offsets[i] + width`, where the width is
-/// `queries[i].dim()`, or twice that with `HermiteCubic`, which stores the
-/// channel's time derivatives after its values.
+/// Each node holds the query's [`ChannelQuery::dim`] values, followed by their
+/// time derivatives when the store was created with `derivatives`, which a
+/// `HermiteCubic` reader needs. The store holds node values only; a reader
+/// supplies the [`GridInterpolator`].
 #[derive(Debug, Clone)]
-pub(crate) struct EphemerisTable {
+pub(crate) struct EphemerisStore {
     store: NodeStore<Box<[f64]>>,
-    queries: Vec<ChannelQuery>,
-    offsets: Vec<usize>,
-    stride: usize,
-    interpolator: GridInterpolator,
+    query: ChannelQuery,
+    derivatives: bool,
+    #[cfg(test)]
+    pub(crate) nodes_computed: usize,
 }
 
-impl EphemerisTable {
-    /// Create an empty table with linear interpolation.
+impl EphemerisStore {
+    /// Create an empty store.
     ///
     /// # Arguments
+    /// - `query`: Query whose values the nodes hold
     /// - `step`: Grid spacing in seconds
-    /// - `queries`: Channel queries, in channel order
+    /// - `derivatives`: Whether nodes also hold the query's time derivatives; `true` exactly
+    ///   when the readers interpolate with `HermiteCubic`
     ///
     /// # Returns
-    /// - `EphemerisTable`: Table holding no nodes
+    /// - `EphemerisStore`: Store holding no nodes
     ///
     /// # Examples
     ///
     /// ```ignore
-    /// let queries = ephemeris_channels(&cfg).into_iter().map(|(_, q)| q).collect();
-    /// let table = EphemerisTable::new(60.0, queries);
+    /// let store = EphemerisStore::new(query, 60.0, false);
     /// ```
-    pub(crate) fn new(step: f64, queries: Vec<ChannelQuery>) -> Self {
-        let mut table = EphemerisTable {
+    pub(crate) fn new(query: ChannelQuery, step: f64, derivatives: bool) -> Self {
+        EphemerisStore {
             store: NodeStore::new(step),
-            queries,
-            offsets: Vec::new(),
-            stride: 0,
-            interpolator: GridInterpolator::new(InterpolationMethod::Linear),
-        };
-        table.layout();
-        table
-    }
-
-    /// Set the interpolation method of an empty table.
-    ///
-    /// # Arguments
-    /// - `method`: `Linear`, `Lagrange { degree }` with `degree >= 1`, or `HermiteCubic`; any
-    ///   other method interpolates linearly
-    ///
-    /// # Returns
-    /// - `EphemerisTable`: The table using `method`
-    pub(crate) fn with_interpolation(mut self, method: InterpolationMethod) -> Self {
-        debug_assert!(self.store.nodes.is_empty());
-        self.interpolator = GridInterpolator::new(method);
-        self.layout();
-        self
-    }
-
-    /// Whether nodes store each channel's time derivatives after its values.
-    fn stores_derivatives(&self) -> bool {
-        self.interpolator.method == InterpolationMethod::HermiteCubic
-    }
-
-    fn layout(&mut self) {
-        let factor = if self.stores_derivatives() { 2 } else { 1 };
-        self.offsets.clear();
-        self.stride = 0;
-        for query in &self.queries {
-            self.offsets.push(self.stride);
-            self.stride += factor * query.dim();
+            query,
+            derivatives,
+            #[cfg(test)]
+            nodes_computed: 0,
         }
+    }
+
+    /// Query whose values the store holds.
+    pub(crate) fn query(&self) -> &ChannelQuery {
+        &self.query
+    }
+
+    /// Grid spacing in seconds.
+    pub(crate) fn step(&self) -> f64 {
+        self.store.step
+    }
+
+    /// Whether nodes hold the query's time derivatives after its values.
+    pub(crate) fn derivatives(&self) -> bool {
+        self.derivatives
     }
 
     /// Node range currently held, or `None` when empty.
@@ -944,54 +931,52 @@ impl EphemerisTable {
         self.store.coverage()
     }
 
-    /// Nodes the table reads for queries between two epochs.
+    /// Whether the store holds every node of a range.
     ///
     /// # Arguments
-    /// - `start`: One end of the span
-    /// - `end`: The other end of the span
+    /// - `need`: Node range to check
     ///
     /// # Returns
-    /// - `NodeRange`: Nodes bracketing the span, widened by the interpolation method's reach
-    pub(crate) fn span(&self, start: Epoch, end: Epoch) -> NodeRange {
-        self.interpolator.span(self.store.step, start, end)
+    /// - `bool`: `true` when every node of `need` is held
+    pub(crate) fn holds(&self, need: NodeRange) -> bool {
+        self.store.holds(need)
     }
 
-    /// Extend the table to cover `need`, computing only missing nodes.
+    /// Extend the store to cover `need`, computing only missing nodes.
     ///
-    /// Follows the extension rules of [`FrameRotationTable::ensure`]. Each
-    /// batch of missing nodes first loads the kernels of every query once,
-    /// then computes the nodes in parallel on the brahe thread pool.
+    /// Follows the extension rules of [`RotationStore::ensure`]. Each batch of
+    /// missing nodes first loads the query's kernels once, then computes the
+    /// nodes in parallel on the brahe thread pool.
     ///
     /// # Arguments
     /// - `need`: Node range that must be held after the call
     ///
     /// # Returns
-    /// - `Result<(), BraheError>`: The first kernel load error in channel order, else the error
-    ///   of the first failing query, ordered by node index and then by channel; the nodes of a
-    ///   failing batch are not stored
+    /// - `Result<(), BraheError>`: The kernel load error, else the error of the lowest-index
+    ///   failing node; the nodes of a failing batch are not stored
     ///
     /// # Examples
     ///
     /// ```ignore
-    /// table.ensure(table.span(epoch, epoch + 3600.0))?;
+    /// store.ensure(interp.span(store.step(), epoch, epoch + 3600.0))?;
     /// ```
     pub(crate) fn ensure(&mut self, need: NodeRange) -> Result<(), BraheError> {
-        let queries = &self.queries;
-        let stride = self.stride;
-        let derivatives = self.stores_derivatives();
+        let query = &self.query;
+        let derivatives = self.derivatives;
+        #[cfg(test)]
+        let computed = &mut self.nodes_computed;
         self.store.ensure(need, |range| {
-            for query in queries {
-                query.load_kernels()?;
+            query.load_kernels()?;
+            #[cfg(test)]
+            {
+                *computed += (range.k_max - range.k_min + 1) as usize;
             }
             compute_parallel(range, |e| {
-                let mut node = Vec::with_capacity(stride);
-                for query in queries {
-                    if derivatives {
-                        node.extend(query.evaluate_with_derivative(e)?);
-                    } else {
-                        node.extend(query.evaluate(e)?);
-                    }
-                }
+                let node = if derivatives {
+                    query.evaluate_with_derivative(e)?
+                } else {
+                    query.evaluate(e)?
+                };
                 Ok(node.into_boxed_slice())
             })
             .into_iter()
@@ -999,34 +984,31 @@ impl EphemerisTable {
         })
     }
 
-    /// Interpolated value of one channel.
+    /// Interpolated value of the query.
     ///
     /// # Arguments
-    /// - `channel`: Channel index
+    /// - `interp`: Interpolation of the node values; `HermiteCubic` requires a store created
+    ///   with derivatives, and `HermiteQuintic` interpolates linearly
     /// - `epoch`: Epoch to evaluate
     ///
     /// # Returns
-    /// - `Option<[f64; 6]>`: The channel's interpolated values in the first
-    ///   [`ChannelQuery::dim`] entries and zeros after them, or `None` when the channel does
-    ///   not exist or a node the interpolation reads is not held
+    /// - `Option<[f64; 6]>`: The interpolated values in the first [`ChannelQuery::dim`]
+    ///   entries and zeros after them, or `None` when a node the interpolation reads is not
+    ///   held
     ///
     /// # Examples
     ///
     /// ```ignore
-    /// table.ensure(table.span(epoch, epoch + 3600.0))?;
-    /// let r_moon = table.value(0, epoch + 90.0).unwrap();
+    /// store.ensure(interp.span(store.step(), epoch, epoch + 3600.0))?;
+    /// let r_moon = store.value(&interp, epoch + 90.0).unwrap();
     /// ```
-    pub(crate) fn value(&self, channel: usize, epoch: Epoch) -> Option<[f64; 6]> {
-        let dim = self.queries.get(channel)?.dim();
-        let off = self.offsets[channel];
+    pub(crate) fn value(&self, interp: &GridInterpolator, epoch: Epoch) -> Option<[f64; 6]> {
+        let dim = self.query().dim();
         let mut out = [0.0; 6];
-        match self.interpolator.method {
+        match interp.method() {
             InterpolationMethod::Linear | InterpolationMethod::HermiteQuintic => {
                 let (a, b, s) = self.store.bracket(epoch)?;
-                for (o, (a, b)) in out
-                    .iter_mut()
-                    .zip(a[off..off + dim].iter().zip(&b[off..off + dim]))
-                {
+                for (o, (a, b)) in out.iter_mut().zip(a[..dim].iter().zip(&b[..dim])) {
                     *o = a + (b - a) * s;
                 }
             }
@@ -1037,13 +1019,13 @@ impl EphemerisTable {
                 let nodes = &self.store.nodes;
                 if s == 0.0 {
                     let node = &nodes[i + (k - first) as usize];
-                    out[..dim].copy_from_slice(&node[off..off + dim]);
+                    out[..dim].copy_from_slice(&node[..dim]);
                     return Some(out);
                 }
                 let u = (k - first) as f64 + s;
                 let mut den = 0.0;
-                for (j, c) in self.interpolator.lagrange_terms(u).enumerate() {
-                    for (o, y) in out.iter_mut().zip(&nodes[i + j][off..off + dim]) {
+                for (j, c) in interp.lagrange_terms(u).enumerate() {
+                    for (o, y) in out.iter_mut().zip(&nodes[i + j][..dim]) {
                         *o += c * y;
                     }
                     den += c;
@@ -1053,16 +1035,17 @@ impl EphemerisTable {
                 }
             }
             InterpolationMethod::HermiteCubic => {
+                debug_assert!(self.derivatives());
                 let (a, b, s) = self.store.bracket(epoch)?;
                 if s == 0.0 {
-                    out[..dim].copy_from_slice(&a[off..off + dim]);
+                    out[..dim].copy_from_slice(&a[..dim]);
                     return Some(out);
                 }
                 let h = self.store.step;
                 for c in (0..dim).step_by(3) {
                     let node_state = |node: &[f64]| {
-                        let value = &node[off + c..off + c + 3];
-                        let derivative = &node[off + dim + c..off + dim + c + 3];
+                        let value = &node[c..c + 3];
+                        let derivative = &node[dim + c..dim + c + 3];
                         SVector::<f64, 6>::from_iterator(value.iter().chain(derivative).copied())
                     };
                     let x = interpolate_hermite_cubic_svector6(
@@ -1132,16 +1115,18 @@ impl PrecomputeKey {
 
 /// Precomputed time-only force-model inputs for a [`PrecomputeKey`].
 ///
-/// Holds the frame-rotation and ephemeris tables on the absolute grid. A
-/// propagator extends the tables over each requested span before integrating
-/// and on demand when the dynamics are evaluated at an epoch outside them.
+/// Holds the frame-rotation store and one ephemeris store per channel on the
+/// absolute grid. A propagator extends the stores over each requested span
+/// before integrating and on demand when the dynamics are evaluated at an
+/// epoch outside them.
 /// Bundles are shared between propagators through `Arc` and copied on write
 /// when one extends them.
 #[derive(Debug, Clone)]
 pub(crate) struct PrecomputedInputs {
     key: PrecomputeKey,
-    rotation: Option<FrameRotationTable>,
-    ephemeris: Option<EphemerisTable>,
+    rotation: Option<(RotationStore, GridInterpolator)>,
+    ephemeris: Vec<EphemerisStore>,
+    ephemeris_interpolator: GridInterpolator,
 }
 
 impl PrecomputedInputs {
@@ -1157,11 +1142,22 @@ impl PrecomputedInputs {
             key: key.clone(),
             rotation: key
                 .frame_rotation
-                .map(|(step, method)| FrameRotationTable::new(step).with_interpolation(method)),
-            ephemeris: key.ephemeris.as_ref().map(|(step, method, channels)| {
-                EphemerisTable::new(*step, channels.iter().map(|(_, q)| q.clone()).collect())
-                    .with_interpolation(*method)
-            }),
+                .map(|(step, method)| (RotationStore::new(step), GridInterpolator::new(method))),
+            ephemeris: key
+                .ephemeris
+                .as_ref()
+                .map_or_else(Vec::new, |(step, method, channels)| {
+                    let derivatives = *method == InterpolationMethod::HermiteCubic;
+                    channels
+                        .iter()
+                        .map(|(_, q)| EphemerisStore::new(q.clone(), *step, derivatives))
+                        .collect()
+                }),
+            ephemeris_interpolator: GridInterpolator::new(
+                key.ephemeris
+                    .as_ref()
+                    .map_or(InterpolationMethod::Linear, |(_, method, _)| *method),
+            ),
         }
     }
 
@@ -1185,11 +1181,10 @@ impl PrecomputedInputs {
     pub(crate) fn covers_span(&self, start: Epoch, end: Epoch) -> bool {
         self.rotation
             .as_ref()
-            .is_none_or(|t| t.store.holds(t.span(start, end)))
-            && self
-                .ephemeris
-                .as_ref()
-                .is_none_or(|t| t.store.holds(t.span(start, end)))
+            .is_none_or(|(store, interp)| store.holds(interp.span(store.step(), start, end)))
+            && self.ephemeris.iter().all(|store| {
+                store.holds(self.ephemeris_interpolator.span(store.step(), start, end))
+            })
     }
 
     /// Whether every table holds the nodes its interpolation method reads at an epoch.
@@ -1217,11 +1212,11 @@ impl PrecomputedInputs {
     /// - `Result<(), BraheError>`: `Ok(())` once every table covers the span, or the first
     ///   ephemeris query error
     pub(crate) fn ensure(&mut self, start: Epoch, end: Epoch) -> Result<(), BraheError> {
-        if let Some(table) = self.ephemeris.as_mut() {
-            table.ensure(table.span(start, end))?;
+        for store in &mut self.ephemeris {
+            store.ensure(self.ephemeris_interpolator.span(store.step(), start, end))?;
         }
-        if let Some(table) = self.rotation.as_mut() {
-            table.ensure(table.span(start, end));
+        if let Some((store, interp)) = self.rotation.as_mut() {
+            store.ensure(interp.span(store.step(), start, end));
         }
         Ok(())
     }
@@ -1235,7 +1230,8 @@ impl PrecomputedInputs {
     /// - `Option<SMatrix3>`: Interpolated rotation, or `None` when the bundle has no
     ///   frame-rotation table or the table does not bracket `epoch`
     pub(crate) fn rotation(&self, epoch: Epoch) -> Option<SMatrix3> {
-        self.rotation.as_ref()?.rotation(epoch)
+        let (store, interp) = self.rotation.as_ref()?;
+        store.rotation(interp, epoch)
     }
 
     /// Ephemeris channel value for a force-model site.
@@ -1258,19 +1254,23 @@ impl PrecomputedInputs {
     pub(crate) fn ephemeris(&self, role: &ChannelRole, epoch: Epoch) -> Option<[f64; 6]> {
         let (_, _, channels) = self.key.ephemeris.as_ref()?;
         let channel = channels.iter().position(|(r, _)| r == role)?;
-        self.ephemeris.as_ref()?.value(channel, epoch)
+        self.ephemeris
+            .get(channel)?
+            .value(&self.ephemeris_interpolator, epoch)
     }
 
     /// Number of frame-rotation nodes computed over the bundle's lifetime.
     #[cfg(test)]
     pub(crate) fn rotation_nodes_computed(&self) -> usize {
-        self.rotation.as_ref().map_or(0, |t| t.nodes_computed)
+        self.rotation
+            .as_ref()
+            .map_or(0, |(store, _)| store.nodes_computed)
     }
 
     /// Node range held by the frame-rotation table.
     #[cfg(test)]
     pub(crate) fn rotation_coverage(&self) -> Option<NodeRange> {
-        self.rotation.as_ref()?.coverage()
+        self.rotation.as_ref()?.0.coverage()
     }
 }
 
@@ -1548,7 +1548,7 @@ mod tests {
         let key = PrecomputeKey::from_force_config(&cfg).unwrap();
         let inputs = PrecomputedInputs::new(&key);
         assert!(inputs.rotation.is_none());
-        assert!(inputs.ephemeris.is_some());
+        assert!(!inputs.ephemeris.is_empty());
 
         let no_ephemeris = ForceModelConfig {
             precompute: Some(PrecomputeConfig {
@@ -1743,33 +1743,62 @@ mod tests {
         ]
     }
 
+    /// One store per query, holding derivatives when `method` is `HermiteCubic`.
+    fn ephemeris_stores(
+        step: f64,
+        queries: &[ChannelQuery],
+        method: InterpolationMethod,
+    ) -> Vec<EphemerisStore> {
+        queries
+            .iter()
+            .map(|q| {
+                EphemerisStore::new(q.clone(), step, method == InterpolationMethod::HermiteCubic)
+            })
+            .collect()
+    }
+
+    /// Extends every store over the span between two epochs.
+    fn ensure_ephemeris_stores(
+        stores: &mut [EphemerisStore],
+        interp: &GridInterpolator,
+        start: Epoch,
+        end: Epoch,
+    ) -> Result<(), BraheError> {
+        for store in stores {
+            store.ensure(interp.span(store.step(), start, end))?;
+        }
+        Ok(())
+    }
+
     #[test]
     #[serial]
-    fn test_EphemerisTable_node_exact() {
+    fn test_EphemerisStore_node_exact() {
         setup_global_test_eop();
         setup_global_test_spice();
         let queries = all_query_kinds();
-        let mut table = EphemerisTable::new(60.0, queries.clone());
+        let interp = GridInterpolator::new(InterpolationMethod::Linear);
+        let mut stores = ephemeris_stores(60.0, &queries, InterpolationMethod::Linear);
         let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 13.0, 0.0, TimeSystem::UTC);
         let need = NodeRange::bracketing(60.0, t0, t0 + 300.0);
-        table.ensure(need).unwrap();
+        for store in &mut stores {
+            store.ensure(need).unwrap();
+        }
         for k in need.k_min..need.k_max {
             let e = need.epoch(k);
             for (i, query) in queries.iter().enumerate() {
                 let exact = query.evaluate(e).unwrap();
                 assert_eq!(exact.len(), query.dim());
-                let value = table.value(i, e).unwrap();
+                let value = stores[i].value(&interp, e).unwrap();
                 assert_eq!(&value[..query.dim()], exact.as_slice());
                 assert!(value[query.dim()..].iter().all(|v| *v == 0.0));
             }
         }
-        assert!(table.value(queries.len(), t0).is_none());
-        assert!(table.value(0, t0 - 3600.0).is_none());
+        assert!(stores[0].value(&interp, t0 - 3600.0).is_none());
     }
 
     #[test]
     #[serial]
-    fn test_EphemerisTable_moon_offgrid_error() {
+    fn test_EphemerisStore_moon_offgrid_error() {
         setup_global_test_eop();
         setup_global_test_spice();
         let queries = vec![
@@ -1782,18 +1811,21 @@ mod tests {
                 source: EphemerisSource::DE440s,
             },
         ];
-        let mut table = EphemerisTable::new(60.0, queries.clone());
+        let interp = GridInterpolator::new(InterpolationMethod::Linear);
+        let mut stores = ephemeris_stores(60.0, &queries, InterpolationMethod::Linear);
         let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
-        table
-            .ensure(NodeRange::bracketing(60.0, t0, t0 + 86400.0))
-            .unwrap();
+        for store in &mut stores {
+            store
+                .ensure(NodeRange::bracketing(60.0, t0, t0 + 86400.0))
+                .unwrap();
+        }
         let mut max_err = [0.0_f64; 2];
         let mut t = 0.0;
         while t < 86400.0 {
             let e = t0 + t;
             for (i, query) in queries.iter().enumerate() {
                 let exact = query.evaluate(e).unwrap();
-                let value = table.value(i, e).unwrap();
+                let value = stores[i].value(&interp, e).unwrap();
                 let err = (0..3)
                     .map(|j| (value[j] - exact[j]).powi(2))
                     .sum::<f64>()
@@ -1812,7 +1844,7 @@ mod tests {
 
     #[test]
     #[parallel]
-    fn test_EphemerisTable_ensure_returns_first_query_error() {
+    fn test_EphemerisStore_ensure_returns_first_query_error() {
         let queries = vec![
             ChannelQuery::GeocentricThirdBody {
                 body: ThirdBody::Mercury,
@@ -1823,13 +1855,12 @@ mod tests {
                 source: EphemerisSource::LowPrecision,
             },
         ];
-        let mut table = EphemerisTable::new(60.0, queries);
+        let interp = GridInterpolator::new(InterpolationMethod::Linear);
+        let mut stores = ephemeris_stores(60.0, &queries, InterpolationMethod::Linear);
         let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
-        let err = table
-            .ensure(NodeRange::bracketing(60.0, t0, t0 + 600.0))
-            .unwrap_err();
+        let err = ensure_ephemeris_stores(&mut stores, &interp, t0, t0 + 600.0).unwrap_err();
         assert!(err.to_string().contains("Mercury"), "{err}");
-        assert!(table.coverage().is_none());
+        assert!(stores[0].coverage().is_none());
     }
 
     #[test]
@@ -1890,32 +1921,34 @@ mod tests {
 
     #[test]
     #[parallel]
-    fn test_FrameRotationTable_node_exact() {
+    fn test_RotationStore_node_exact() {
         setup_global_test_eop();
-        let mut table = FrameRotationTable::new(600.0);
+        let mut store = RotationStore::new(600.0);
+        let interp = GridInterpolator::new(InterpolationMethod::Linear);
         let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
         let need = NodeRange::bracketing(600.0, t0, t0 + 3000.0);
-        table.ensure(need);
+        store.ensure(need);
         for k in need.k_min..need.k_max {
             let e = need.epoch(k);
             let exact = polar_motion(e) * earth_rotation(e) * bias_precession_nutation(e);
-            assert_eq!(table.rotation(e).unwrap(), exact);
+            assert_eq!(store.rotation(&interp, e).unwrap(), exact);
         }
     }
 
     #[test]
     #[parallel]
-    fn test_FrameRotationTable_offgrid_error() {
+    fn test_RotationStore_offgrid_error() {
         setup_global_test_eop();
-        let mut table = FrameRotationTable::new(600.0);
+        let mut store = RotationStore::new(600.0);
+        let interp = GridInterpolator::new(InterpolationMethod::Linear);
         let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
-        table.ensure(NodeRange::bracketing(600.0, t0, t0 + 86400.0));
+        store.ensure(NodeRange::bracketing(600.0, t0, t0 + 86400.0));
         let mut max_err: f64 = 0.0;
         let mut t = 0.0;
         while t < 86400.0 {
             let e = t0 + t;
             let exact = rotation_eci_to_ecef(e);
-            let approx = table.rotation(e).unwrap();
+            let approx = store.rotation(&interp, e).unwrap();
             let err = (exact.transpose() * approx - SMatrix3::identity()).norm() / 2f64.sqrt();
             max_err = max_err.max(err);
             t += 7.3;
@@ -1940,81 +1973,165 @@ mod tests {
 
     #[test]
     #[parallel]
-    fn test_FrameRotationTable_ensure_fills_small_gap() {
+    fn test_RotationStore_ensure_fills_small_gap() {
         setup_global_test_eop();
-        let mut table = FrameRotationTable::new(600.0);
+        let mut store = RotationStore::new(600.0);
+        let interp = GridInterpolator::new(InterpolationMethod::Linear);
         let base = NodeRange {
             step: 600.0,
             k_min: 40000,
             k_max: 40002,
         };
-        table.ensure(base);
-        assert_eq!(table.nodes_computed, 3);
+        store.ensure(base);
+        assert_eq!(store.nodes_computed, 3);
         let need = NodeRange {
             step: 600.0,
             k_min: base.k_max + 3,
             k_max: base.k_max + 4,
         };
-        table.ensure(need);
-        assert_eq!(table.nodes_computed, 3 + 2 + 2);
-        let cov = table.coverage().unwrap();
+        store.ensure(need);
+        assert_eq!(store.nodes_computed, 3 + 2 + 2);
+        let cov = store.coverage().unwrap();
         assert_eq!((cov.k_min, cov.k_max), (base.k_min, need.k_max));
         let e = base.epoch(base.k_max) + 700.0;
-        assert!(table.rotation(e).is_some());
+        assert!(store.rotation(&interp, e).is_some());
 
         let below = NodeRange {
             step: 600.0,
             k_min: base.k_min - 5,
             k_max: base.k_min - 4,
         };
-        table.ensure(below);
-        let cov = table.coverage().unwrap();
+        store.ensure(below);
+        let cov = store.coverage().unwrap();
         assert_eq!((cov.k_min, cov.k_max), (below.k_min, need.k_max));
     }
 
     #[test]
     #[parallel]
-    fn test_FrameRotationTable_outside_range_none() {
+    fn test_RotationStore_outside_range_none() {
         setup_global_test_eop();
-        let mut table = FrameRotationTable::new(600.0);
+        let mut store = RotationStore::new(600.0);
+        let interp = GridInterpolator::new(InterpolationMethod::Linear);
         let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
-        assert!(table.rotation(t0).is_none());
-        table.ensure(NodeRange::bracketing(600.0, t0, t0 + 100.0));
-        assert!(table.rotation(t0 + 50.0).is_some());
-        assert!(table.rotation(t0 - 3600.0).is_none());
-        assert!(table.rotation(t0 + 3600.0).is_none());
+        assert!(store.rotation(&interp, t0).is_none());
+        store.ensure(NodeRange::bracketing(600.0, t0, t0 + 100.0));
+        assert!(store.rotation(&interp, t0 + 50.0).is_some());
+        assert!(store.rotation(&interp, t0 - 3600.0).is_none());
+        assert!(store.rotation(&interp, t0 + 3600.0).is_none());
     }
 
     #[test]
     #[parallel]
-    fn test_FrameRotationTable_ensure_appends_only_missing() {
+    fn test_RotationStore_ensure_appends_only_missing() {
         setup_global_test_eop();
-        let mut table = FrameRotationTable::new(600.0);
+        let mut store = RotationStore::new(600.0);
+        let interp = GridInterpolator::new(InterpolationMethod::Linear);
         let t0 = grid_anchor() + 600.0 * 40000.0 + 300.0;
-        table.ensure(NodeRange::bracketing(600.0, t0, t0 + 600.0));
-        let first = table.coverage().unwrap();
+        store.ensure(NodeRange::bracketing(600.0, t0, t0 + 600.0));
+        let first = store.coverage().unwrap();
         assert_eq!(first.k_max - first.k_min + 1, 3);
-        assert_eq!(table.nodes_computed, 3);
+        assert_eq!(store.nodes_computed, 3);
 
-        table.ensure(NodeRange::bracketing(600.0, t0 + 600.0, t0 + 1200.0));
-        assert_eq!(table.nodes_computed, 4);
-        let cov = table.coverage().unwrap();
+        store.ensure(NodeRange::bracketing(600.0, t0 + 600.0, t0 + 1200.0));
+        assert_eq!(store.nodes_computed, 4);
+        let cov = store.coverage().unwrap();
         assert_eq!((cov.k_min, cov.k_max), (first.k_min, first.k_max + 1));
 
-        table.ensure(NodeRange::bracketing(600.0, t0 - 600.0, t0));
-        assert_eq!(table.nodes_computed, 5);
-        let cov = table.coverage().unwrap();
+        store.ensure(NodeRange::bracketing(600.0, t0 - 600.0, t0));
+        assert_eq!(store.nodes_computed, 5);
+        let cov = store.coverage().unwrap();
         assert_eq!((cov.k_min, cov.k_max), (first.k_min - 1, first.k_max + 1));
         let e = t0 - 300.0;
         assert_abs_diff_eq!(
-            (table.rotation(e).unwrap() - rotation_eci_to_ecef(e)).norm(),
+            (store.rotation(&interp, e).unwrap() - rotation_eci_to_ecef(e)).norm(),
             0.0,
             epsilon = 1e-9
         );
 
         let far = NodeRange::bracketing(600.0, t0 + 864000.0, t0 + 864100.0);
-        table.ensure(far);
-        assert_eq!(table.coverage().unwrap(), far);
+        store.ensure(far);
+        assert_eq!(store.coverage().unwrap(), far);
+    }
+
+    #[test]
+    #[parallel]
+    fn test_RotationStore_shared_between_interpolators() {
+        setup_global_test_eop();
+        let t0 = Epoch::from_datetime(2024, 1, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
+        let linear = GridInterpolator::new(InterpolationMethod::Linear);
+        let lagrange = GridInterpolator::new(InterpolationMethod::Lagrange { degree: 3 });
+        let mut store = RotationStore::new(600.0);
+        store.ensure(lagrange.span(600.0, t0, t0 + 3600.0));
+        let before = store.nodes_computed;
+        store.ensure(linear.span(600.0, t0, t0 + 3600.0));
+        assert_eq!(store.nodes_computed, before);
+        let e = t0 + 1234.5;
+        assert!(store.rotation(&linear, e).is_some());
+        assert!(store.rotation(&lagrange, e).is_some());
+    }
+
+    #[test]
+    #[serial]
+    fn test_EphemerisStore_node_values_match_direct_evaluation() {
+        setup_global_test_eop();
+        setup_global_test_spice();
+        let queries = all_query_kinds();
+        let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 13.0, 0.0, TimeSystem::UTC);
+        let mut methods = table_methods();
+        methods.push(InterpolationMethod::HermiteCubic);
+        for method in methods {
+            let interp = GridInterpolator::new(method);
+            let mut stores = ephemeris_stores(60.0, &queries, method);
+            ensure_ephemeris_stores(&mut stores, &interp, t0, t0 + 300.0).unwrap();
+            let linear = NodeRange::bracketing(60.0, t0, t0 + 300.0);
+            for k in linear.k_min..linear.k_max {
+                let e = linear.epoch(k);
+                for (store, query) in stores.iter().zip(&queries) {
+                    let exact = query.evaluate(e).unwrap();
+                    let value = store.value(&interp, e).unwrap();
+                    for (v, x) in value.iter().zip(&exact) {
+                        assert_eq!(v.to_bits(), x.to_bits(), "{method:?} {query:?}");
+                    }
+                    assert!(value[query.dim()..].iter().all(|v| *v == 0.0));
+                }
+            }
+        }
+
+        let moon = ChannelQuery::GeocentricThirdBody {
+            body: ThirdBody::Moon,
+            source: EphemerisSource::DE440s,
+        };
+        let sun = ChannelQuery::GeocentricThirdBody {
+            body: ThirdBody::Sun,
+            source: EphemerisSource::DE440s,
+        };
+        let queries = vec![moon, sun];
+        for (method, limits) in [
+            (InterpolationMethod::Linear, [1.5, 3.5]),
+            (
+                InterpolationMethod::Lagrange { degree: 3 },
+                [0.01, f64::INFINITY],
+            ),
+            (InterpolationMethod::HermiteCubic, [0.01, f64::INFINITY]),
+        ] {
+            let interp = GridInterpolator::new(method);
+            let mut stores = ephemeris_stores(60.0, &queries, method);
+            ensure_ephemeris_stores(&mut stores, &interp, t0, t0 + 3600.0).unwrap();
+            let mut t = 0.0;
+            while t < 3600.0 {
+                let e = t0 + t;
+                for (i, query) in queries.iter().enumerate() {
+                    let exact = query.evaluate(e).unwrap();
+                    let value = stores[i].value(&interp, e).unwrap();
+                    let err = (0..3)
+                        .map(|j| (value[j] - exact[j]).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    assert!(err < limits[i], "{method:?} {query:?} error {err}");
+                }
+                t += 7.3;
+            }
+        }
     }
 
     #[test]
@@ -2065,18 +2182,23 @@ mod tests {
 
     #[test]
     #[parallel]
-    fn test_FrameRotationTable_node_exact_all_methods() {
+    fn test_RotationStore_node_exact_all_methods() {
         setup_global_test_eop();
         let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
         for method in table_methods() {
-            let mut table = FrameRotationTable::new(600.0).with_interpolation(method);
-            let need = table.span(t0, t0 + 3000.0);
-            table.ensure(need);
+            let interp = GridInterpolator::new(method);
+            let mut store = RotationStore::new(600.0);
+            let need = interp.span(600.0, t0, t0 + 3000.0);
+            store.ensure(need);
             let linear = NodeRange::bracketing(600.0, t0, t0 + 3000.0);
             for k in linear.k_min..linear.k_max {
                 let e = linear.epoch(k);
                 let exact = polar_motion(e) * earth_rotation(e) * bias_precession_nutation(e);
-                assert_eq!(table.rotation(e).unwrap(), exact, "{method:?} node {k}");
+                assert_eq!(
+                    store.rotation(&interp, e).unwrap(),
+                    exact,
+                    "{method:?} node {k}"
+                );
             }
         }
     }
@@ -2085,14 +2207,15 @@ mod tests {
     /// day sampled every 7.3 s.
     fn rotation_offgrid_error(step: f64, method: InterpolationMethod) -> f64 {
         let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
-        let mut table = FrameRotationTable::new(step).with_interpolation(method);
-        table.ensure(table.span(t0, t0 + 86400.0));
+        let interp = GridInterpolator::new(method);
+        let mut store = RotationStore::new(step);
+        store.ensure(interp.span(step, t0, t0 + 86400.0));
         let mut max_err: f64 = 0.0;
         let mut t = 0.0;
         while t < 86400.0 {
             let e = t0 + t;
             let exact = rotation_eci_to_ecef(e);
-            let approx = table.rotation(e).unwrap();
+            let approx = store.rotation(&interp, e).unwrap();
             let err = (exact.transpose() * approx - SMatrix3::identity()).norm() / 2f64.sqrt();
             max_err = max_err.max(err);
             t += 7.3;
@@ -2102,7 +2225,7 @@ mod tests {
 
     #[test]
     #[parallel]
-    fn test_FrameRotationTable_lagrange_offgrid_error() {
+    fn test_RotationStore_lagrange_offgrid_error() {
         setup_global_test_eop();
         let linear = rotation_offgrid_error(600.0, InterpolationMethod::Linear);
         let lagrange = rotation_offgrid_error(600.0, InterpolationMethod::Lagrange { degree: 3 });
@@ -2117,45 +2240,49 @@ mod tests {
 
     #[test]
     #[parallel]
-    fn test_FrameRotationTable_lagrange_coverage_padding() {
+    fn test_RotationStore_lagrange_coverage_padding() {
         setup_global_test_eop();
         let t0 = grid_anchor() + 600.0 * 40000.0 + 100.0;
         let t1 = t0 + 1750.0;
         let linear = NodeRange::bracketing(600.0, t0, t1);
         for (degree, below, above) in [(5, 2, 2), (4, 2, 2)] {
             let method = InterpolationMethod::Lagrange { degree };
-            let mut table = FrameRotationTable::new(600.0).with_interpolation(method);
-            let need = table.span(t0, t1);
+            let interp = GridInterpolator::new(method);
+            let mut store = RotationStore::new(600.0);
+            let need = interp.span(600.0, t0, t1);
             assert_eq!(
                 (need.k_min, need.k_max),
                 (linear.k_min - below, linear.k_max + above),
                 "{method:?}"
             );
-            table.ensure(need);
-            assert!(table.store.holds(need));
+            store.ensure(need);
+            assert!(store.holds(need));
             let mut t = 0.0;
             while t <= t1 - t0 {
-                assert!(table.rotation(t0 + t).is_some(), "{method:?} at {t}");
+                assert!(
+                    store.rotation(&interp, t0 + t).is_some(),
+                    "{method:?} at {t}"
+                );
                 t += 10.0;
             }
-            assert!(table.rotation(t1).is_some());
+            assert!(store.rotation(&interp, t1).is_some());
             let last = linear.epoch(linear.k_max - 1) + 599.0;
-            assert!(table.rotation(last).is_some(), "{method:?}");
+            assert!(store.rotation(&interp, last).is_some(), "{method:?}");
 
-            let mut short = FrameRotationTable::new(600.0).with_interpolation(method);
+            let mut short = RotationStore::new(600.0);
             short.ensure(NodeRange {
                 step: 600.0,
                 k_min: need.k_min + 1,
                 k_max: need.k_max,
             });
-            assert!(short.rotation(t0).is_none(), "{method:?}");
-            let mut short = FrameRotationTable::new(600.0).with_interpolation(method);
+            assert!(short.rotation(&interp, t0).is_none(), "{method:?}");
+            let mut short = RotationStore::new(600.0);
             short.ensure(NodeRange {
                 step: 600.0,
                 k_min: need.k_min,
                 k_max: need.k_max - 1,
             });
-            assert!(short.rotation(last).is_none(), "{method:?}");
+            assert!(short.rotation(&interp, last).is_none(), "{method:?}");
         }
     }
 
@@ -2232,7 +2359,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_EphemerisTable_node_exact_all_methods() {
+    fn test_EphemerisStore_node_exact_all_methods() {
         setup_global_test_eop();
         setup_global_test_spice();
         let queries = all_query_kinds();
@@ -2240,14 +2367,15 @@ mod tests {
         let mut methods = table_methods();
         methods.push(InterpolationMethod::HermiteCubic);
         for method in methods {
-            let mut table = EphemerisTable::new(60.0, queries.clone()).with_interpolation(method);
-            table.ensure(table.span(t0, t0 + 300.0)).unwrap();
+            let interp = GridInterpolator::new(method);
+            let mut stores = ephemeris_stores(60.0, &queries, method);
+            ensure_ephemeris_stores(&mut stores, &interp, t0, t0 + 300.0).unwrap();
             let linear = NodeRange::bracketing(60.0, t0, t0 + 300.0);
             for k in linear.k_min..linear.k_max {
                 let e = linear.epoch(k);
                 for (i, query) in queries.iter().enumerate() {
                     let exact = query.evaluate(e).unwrap();
-                    let value = table.value(i, e).unwrap();
+                    let value = stores[i].value(&interp, e).unwrap();
                     assert_eq!(
                         &value[..query.dim()],
                         exact.as_slice(),
@@ -2330,15 +2458,16 @@ mod tests {
             },
         ];
         let t0 = Epoch::from_datetime(2024, 3, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
-        let mut table = EphemerisTable::new(step, queries.clone()).with_interpolation(method);
-        table.ensure(table.span(t0, t0 + 86400.0)).unwrap();
+        let interp = GridInterpolator::new(method);
+        let mut stores = ephemeris_stores(step, &queries, method);
+        ensure_ephemeris_stores(&mut stores, &interp, t0, t0 + 86400.0).unwrap();
         let mut max_err = [0.0_f64; 2];
         let mut t = 0.0;
         while t < 86400.0 {
             let e = t0 + t;
             for (i, query) in queries.iter().enumerate() {
                 let exact = query.evaluate(e).unwrap();
-                let value = table.value(i, e).unwrap();
+                let value = stores[i].value(&interp, e).unwrap();
                 let err = (0..3)
                     .map(|j| (value[j] - exact[j]).powi(2))
                     .sum::<f64>()
@@ -2352,7 +2481,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_EphemerisTable_higher_order_moon_offgrid_error() {
+    fn test_EphemerisStore_higher_order_moon_offgrid_error() {
         setup_global_test_eop();
         setup_global_test_spice();
         for method in [

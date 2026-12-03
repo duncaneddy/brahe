@@ -468,6 +468,39 @@ The example below propagates a LEO orbit for one day with and without both table
         --8<-- "./docs/outputs/numerical_propagation/precomputed_inputs.rs.txt"
         ```
 
+#### Sharing a Table
+
+`PrecomputeConfig.table` takes a `PrecomputeTable` that every propagator built from that configuration reads and extends in place, so propagators propagated one after another compute each node once instead of once per propagator. Results are identical to those from a private table. Without a `table`, each propagator holds a private table.
+
+The table stores nodes per kind of input: frame-rotation nodes by step and interpolation method, ephemeris nodes by body, step, and derivative flag, and space-weather values by UT1 day. Propagators with different force models can therefore share one table and reuse what their models have in common. A Sun and Moon model propagated after a Sun-only model reads the Sun nodes already in the table and adds only the Moon nodes. Space-weather days are stored from three days before the start of the span to the end day.
+
+`par_propagate_to` and `par_propagate_to_d` give every propagator that has no shared table one common table. They then extend each distinct input over the union of the spans of only the propagators that need it, and each propagator refreshes its view of the table over its own span. Propagators that already hold a table are grouped by that table.
+
+The table does not detect changes to the global EOP provider, the global space-weather provider, or the loaded SPICE kernels. `PrecomputeTable.clear()` drops every node, and must be called after any of them change; propagators holding the table rebuild the nodes they need on their next propagation. The example below propagates three LEO orbits with a Sun-only model and a Sun and Moon model against one table, compares each with a private-table twin, runs a parallel propagation, and clears the table.
+
+=== "Python"
+
+    ``` python
+    --8<-- "./examples/numerical_propagation/shared_precompute_table.py:8"
+    ```
+
+=== "Rust"
+
+    ``` rust
+    --8<-- "./examples/numerical_propagation/shared_precompute_table.rs:4"
+    ```
+
+??? example "Output"
+    === "Python"
+        ```
+        --8<-- "./docs/outputs/numerical_propagation/shared_precompute_table.py.txt"
+        ```
+
+    === "Rust"
+        ```
+        --8<-- "./docs/outputs/numerical_propagation/shared_precompute_table.rs.txt"
+        ```
+
 `PrecomputeConfig` also carries `cache_space_weather`, which applies when drag uses NRLMSISE-00. Each day is read from the global space-weather provider the first time it is needed. Later density calls on that day use the stored values instead of going through the shared global provider and its lock, so propagators running in parallel do not contend on that lock.
 
 !!! warning "Global data during propagation"

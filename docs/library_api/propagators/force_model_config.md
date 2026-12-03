@@ -33,6 +33,8 @@ Configuration classes for numerical orbit propagation force models. `ForceModelC
 
 ::: brahe.PrecomputeConfig
 
+::: brahe.PrecomputeTable
+
 ## Enumerations
 
 ::: brahe.AtmosphericModel

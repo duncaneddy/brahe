@@ -193,10 +193,9 @@ struct PrecomputeGroup {
 /// together.
 ///
 /// Propagators without precomputed inputs, and those already terminated, are
-/// left unchanged. Every other propagator reading a table created for it
-/// switches to the table of the first such propagator and keeps it afterwards;
-/// a propagator reading a user-passed table keeps that table. Propagators are
-/// then grouped by table. For each group, the table is extended once for each
+/// left unchanged. Every other propagator switches to the table of the first
+/// such propagator and keeps it afterwards. Propagators are then grouped by
+/// table. For each group, the table is extended once for each
 /// distinct set of inputs its members need, over the union of the spans (from
 /// the current epoch to `target_epoch`) of the members needing those inputs,
 /// computing missing nodes in parallel on the brahe thread pool. Every member
@@ -232,11 +231,9 @@ pub(crate) fn share_precomputed_inputs<'a>(
         let Some(handle) = prop.precompute_handle() else {
             continue;
         };
-        if !handle.shared() {
-            match &adopted {
-                Some(table) => handle.set_table(table.clone()),
-                None => adopted = Some(handle.table()),
-            }
+        match &adopted {
+            Some(table) => handle.set_table(table.clone()),
+            None => adopted = Some(handle.table()),
         }
         let table = handle.table();
         let epoch = prop.current_epoch();

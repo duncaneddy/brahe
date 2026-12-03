@@ -476,7 +476,7 @@ The table stores nodes per kind of input: frame-rotation nodes by step, ephemeri
 
 `par_propagate_to` and `par_propagate_to_d` give every propagator that has no shared table one common table. They then extend each distinct input over the union of the spans of only the propagators that need it, and each propagator then reads the table over its own span. Propagators that already hold a table are grouped by that table.
 
-The table does not detect changes to the global EOP provider, the global space-weather provider, or the loaded SPICE kernels. `PrecomputeTable.clear()` drops every node, and must be called after any of them change; propagators holding the table rebuild the nodes they need on their next propagation. The example below propagates three LEO orbits with a Sun-only model and a Sun and Moon model against one table, compares each with a private-table twin, runs a parallel propagation, and clears the table.
+The table does not detect changes to the global EOP provider, the global space-weather provider, or the loaded SPICE kernels. `PrecomputeTable.clear()` drops every node, and must be called after any of them change; propagators holding the table rebuild the nodes they need on their next propagation. Clearing replaces only the nodes: a propagator that continues from its current state also keeps integrator and tide-model state computed from the previous providers, so propagations that must use only the new data start from new propagators. The example below propagates three LEO orbits with a Sun-only model and a Sun and Moon model against one table, compares each with a private-table twin, runs a parallel propagation, and clears the table.
 
 === "Python"
 

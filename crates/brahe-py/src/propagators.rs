@@ -4769,9 +4769,11 @@ impl PyTidesConfiguration {
 /// Holds frame-rotation, ephemeris, and space-weather nodes on an absolute
 /// time grid. Propagators built from ``PrecomputeConfig`` objects whose
 /// ``table`` is the same table read and extend the same nodes: a propagator
-/// computes only the nodes no other propagator on the table has computed yet,
-/// and its results are bit-identical to those of a propagator with a private
-/// table. Frame-rotation nodes are held per grid step and shared by every
+/// reuses the nodes the table holds for its span and computes the missing
+/// ones, and its results are bit-identical to those of a propagator with a
+/// private table. Each store holds one contiguous span of nodes, so a request
+/// far outside that span replaces it, and propagators extending the same store
+/// concurrently can compute the same nodes more than once. Frame-rotation nodes are held per grid step and shared by every
 /// interpolation method; ephemeris nodes are held per query (body, center, and
 /// ephemeris source), grid step, and whether derivatives are stored
 /// (``HERMITE_CUBIC``); space-weather values are held per UT1 day. Propagators
@@ -4819,7 +4821,11 @@ impl PyPrecomputeTable {
     ///
     /// Propagators holding this table repopulate it on their next
     /// propagation. Call after changing the global EOP provider, the global
-    /// space-weather provider, or the loaded SPICE kernels.
+    /// space-weather provider, or the loaded SPICE kernels. Clearing the table
+    /// replaces only its nodes: a propagator that continues from its current
+    /// state also keeps integrator and tide-model state computed from the
+    /// previous providers, so build new propagators to propagate entirely from
+    /// the new data.
     ///
     /// Example:
     ///     ```python

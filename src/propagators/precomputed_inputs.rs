@@ -1613,9 +1613,11 @@ impl Drop for Checkout<'_> {
 /// Holds frame-rotation, ephemeris and space-weather nodes on an absolute time
 /// grid. Propagators built from a [`PrecomputeConfig`](crate::propagators::PrecomputeConfig)
 /// whose `table` holds clones of one table read and extend the same nodes: a
-/// propagator computes only the nodes no other propagator on the table has
-/// computed yet, and its results are bit-identical to those of a propagator
-/// with a table of its own. Frame-rotation nodes are held per grid step and
+/// propagator reuses the nodes the table holds for its span and computes the
+/// missing ones, and its results are bit-identical to those of a propagator
+/// with a table of its own. Each store holds one contiguous span of nodes, so
+/// a request far outside that span replaces it, and propagators extending the
+/// same store concurrently can compute the same nodes more than once. Frame-rotation nodes are held per grid step and
 /// shared by every interpolation method; ephemeris nodes are held per query
 /// (body, center and ephemeris source), grid step and whether derivatives are
 /// stored (`HermiteCubic`); space-weather values are held per UT1 day.
@@ -1710,6 +1712,11 @@ impl PrecomputeTable {
     /// call are not stored in the table. Memory is released once no
     /// propagator reads the dropped nodes.
     ///
+    /// Clearing the table replaces only its nodes. A propagator that continues
+    /// from its current state also keeps integrator and tide-model state
+    /// computed from the previous providers; build new propagators to
+    /// propagate entirely from the new data.
+    ///
     /// # Examples
     ///
     /// ```rust
@@ -1734,14 +1741,22 @@ impl PrecomputeTable {
     /// };
     /// let epoch = Epoch::from_datetime(2024, 1, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
     /// let state = DVector::from_vec(vec![R_EARTH + 500e3, 0.0, 0.0, 0.0, 7600.0, 0.0]);
-    /// let mut prop = DNumericalOrbitPropagator::builder(epoch, state, force_config)
+    /// let mut prop = DNumericalOrbitPropagator::builder(epoch, state, force_config.clone())
     ///     .build()
     ///     .unwrap();
     /// prop.propagate_to(epoch + 3600.0).unwrap();
     ///
-    /// // New EOP data: drop the nodes computed from the previous provider.
+    /// // New EOP data: drop the nodes computed from the previous provider and
+    /// // continue from a new propagator built on the same table.
     /// set_global_eop_provider(StaticEOPProvider::from_values((1e-6, 2e-6, 0.1, 0.0, 0.0, 0.0)));
     /// table.clear();
+    /// let mut prop = DNumericalOrbitPropagator::builder(
+    ///     prop.current_epoch(),
+    ///     prop.current_state(),
+    ///     force_config,
+    /// )
+    /// .build()
+    /// .unwrap();
     /// prop.propagate_to(epoch + 7200.0).unwrap();
     /// ```
     pub fn clear(&self) {

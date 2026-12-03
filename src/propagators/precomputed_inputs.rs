@@ -7,8 +7,7 @@
  * method reads for requested spans and extend contiguously in place.
  */
 
-use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 
 use nalgebra::{SVector, Vector3};
@@ -1073,11 +1072,14 @@ impl EphemerisStore {
 /// when the force model queries SPICE ephemerides; the key holds the ordered
 /// list of those queries together with the force-model site each one feeds, so
 /// force models querying the same bodies for different purposes get different
-/// keys. Each table's step and interpolation method are part of the key.
+/// keys. Each table's step and interpolation method are part of the key. A
+/// space-weather store applies when `cache_space_weather` is set and drag uses
+/// NRLMSISE-00.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PrecomputeKey {
     frame_rotation: Option<(f64, InterpolationMethod)>,
     ephemeris: Option<(f64, InterpolationMethod, EphemerisChannels)>,
+    space_weather: bool,
 }
 
 /// Ordered ephemeris channels of a force model, each with the site it feeds.
@@ -1103,12 +1105,14 @@ impl PrecomputeKey {
             let channels = ephemeris_channels(cfg);
             (!channels.is_empty()).then_some((step, pre.ephemeris_interpolation, channels))
         });
-        if frame_rotation.is_none() && ephemeris.is_none() {
+        let space_weather = SpaceWeatherStore::applies(cfg);
+        if frame_rotation.is_none() && ephemeris.is_none() && !space_weather {
             return None;
         }
         Some(PrecomputeKey {
             frame_rotation,
             ephemeris,
+            space_weather,
         })
     }
 }
@@ -1127,6 +1131,7 @@ pub(crate) struct PrecomputedInputs {
     rotation: Option<(RotationStore, GridInterpolator)>,
     ephemeris: Vec<EphemerisStore>,
     ephemeris_interpolator: GridInterpolator,
+    space_weather: Option<SpaceWeatherStore>,
 }
 
 impl PrecomputedInputs {
@@ -1158,6 +1163,7 @@ impl PrecomputedInputs {
                     .as_ref()
                     .map_or(InterpolationMethod::Linear, |(_, method, _)| *method),
             ),
+            space_weather: key.space_weather.then(SpaceWeatherStore::new),
         }
     }
 
@@ -1184,6 +1190,10 @@ impl PrecomputedInputs {
             .is_none_or(|(store, interp)| store.holds(interp.span(store.step(), start, end)))
             && self.ephemeris.iter().all(|store| {
                 store.holds(self.ephemeris_interpolator.span(store.step(), start, end))
+            })
+            && self.space_weather.as_ref().is_none_or(|store| {
+                let (first, last) = SpaceWeatherStore::day_range(start, end);
+                store.holds(first, last)
             })
     }
 
@@ -1217,6 +1227,10 @@ impl PrecomputedInputs {
         }
         if let Some((store, interp)) = self.rotation.as_mut() {
             store.ensure(interp.span(store.step(), start, end));
+        }
+        if let Some(store) = self.space_weather.as_mut() {
+            let (first, last) = SpaceWeatherStore::day_range(start, end);
+            store.ensure(first, last);
         }
         Ok(())
     }
@@ -1259,6 +1273,15 @@ impl PrecomputedInputs {
             .value(&self.ephemeris_interpolator, epoch)
     }
 
+    /// Space-weather store.
+    ///
+    /// # Returns
+    /// - `Option<&SpaceWeatherStore>`: The store, or `None` when the key has no space-weather
+    ///   table
+    pub(crate) fn space_weather(&self) -> Option<&SpaceWeatherStore> {
+        self.space_weather.as_ref()
+    }
+
     /// Number of frame-rotation nodes computed over the bundle's lifetime.
     #[cfg(test)]
     pub(crate) fn rotation_nodes_computed(&self) -> usize {
@@ -1276,7 +1299,7 @@ impl PrecomputedInputs {
 
 /// Space-weather values NRLMSISE-00 reads for one UT1 day.
 ///
-/// A field is `None` until a lookup first reads it from the global provider.
+/// A field is `None` when the global provider returned an error for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct SpaceWeatherDay {
     /// Daily Ap.
@@ -1289,26 +1312,30 @@ pub(crate) struct SpaceWeatherDay {
     pub(crate) f107_obs_avg81: Option<f64>,
 }
 
-/// Per-propagator memo of the global space-weather provider, keyed by UT1 day.
+/// Number of UT1 days of Ap history NRLMSISE-00 reads before the evaluation day.
+const SPACE_WEATHER_HISTORY_DAYS: i64 = 3;
+
+/// Space-weather values of the global provider for a span of UT1 days.
 ///
-/// Values are the ones the provider returns for the day; nothing is
-/// interpolated. Provider errors are not stored. Read through
-/// [`CachedSpaceWeather`].
-#[derive(Debug, Default)]
-pub(crate) struct SpaceWeatherCache {
-    days: HashMap<i64, SpaceWeatherDay>,
+/// Values are the ones the provider returns for each day; nothing is
+/// interpolated. Read through [`TabulatedSpaceWeather`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SpaceWeatherStore {
+    days: BTreeMap<i64, SpaceWeatherDay>,
+    #[cfg(test)]
+    days_filled: usize,
 }
 
-impl SpaceWeatherCache {
-    /// Create an empty cache.
+impl SpaceWeatherStore {
+    /// Create a store holding no days.
     ///
     /// # Returns
-    /// - `SpaceWeatherCache`: Cache holding no days
+    /// - `SpaceWeatherStore`: Store holding no days
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    /// Whether a force model reads space weather through the cache.
+    /// Whether a force model reads space weather through the store.
     ///
     /// # Arguments
     /// - `cfg`: Force model configuration
@@ -1316,18 +1343,73 @@ impl SpaceWeatherCache {
     /// # Returns
     /// - `bool`: `true` when `cfg.precompute` sets `cache_space_weather` and drag uses
     ///   NRLMSISE-00
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// let cache = SpaceWeatherCache::applies(&force_config).then(SpaceWeatherCache::new);
-    /// ```
     pub(crate) fn applies(cfg: &ForceModelConfig) -> bool {
         cfg.precompute.is_some_and(|p| p.cache_space_weather)
             && cfg
                 .drag
                 .as_ref()
                 .is_some_and(|d| matches!(d.model, AtmosphericModel::NRLMSISE00(_)))
+    }
+
+    /// UT1 days NRLMSISE-00 reads for evaluations in the span between two epochs.
+    ///
+    /// The range starts three days before the earlier end because the model
+    /// reads Ap up to 57 hours back and F10.7 one day back.
+    ///
+    /// # Arguments
+    /// - `start`: One end of the span
+    /// - `end`: The other end of the span
+    ///
+    /// # Returns
+    /// - `(i64, i64)`: First and last UT1 day (MJD floor), inclusive
+    pub(crate) fn day_range(start: Epoch, end: Epoch) -> (i64, i64) {
+        let a = start.mjd_as_time_system(TimeSystem::UT1);
+        let b = end.mjd_as_time_system(TimeSystem::UT1);
+        (
+            a.min(b).floor() as i64 - SPACE_WEATHER_HISTORY_DAYS,
+            a.max(b).floor() as i64,
+        )
+    }
+
+    /// Whether every day in a range is stored.
+    ///
+    /// # Arguments
+    /// - `first`: First UT1 day (MJD floor)
+    /// - `last`: Last UT1 day (MJD floor), inclusive
+    ///
+    /// # Returns
+    /// - `bool`: `true` when no day in `first..=last` is missing
+    pub(crate) fn holds(&self, first: i64, last: i64) -> bool {
+        (first..=last).all(|day| self.days.contains_key(&day))
+    }
+
+    /// Read the global provider for every day in a range not yet stored.
+    ///
+    /// A field the provider rejects is left `None`.
+    ///
+    /// # Arguments
+    /// - `first`: First UT1 day (MJD floor)
+    /// - `last`: Last UT1 day (MJD floor), inclusive
+    pub(crate) fn ensure(&mut self, first: i64, last: i64) {
+        for day in first..=last {
+            if self.days.contains_key(&day) {
+                continue;
+            }
+            let mjd = day as f64;
+            self.days.insert(
+                day,
+                SpaceWeatherDay {
+                    ap_daily: get_global_ap_daily(mjd).ok(),
+                    ap: get_global_ap_all(mjd).ok(),
+                    f107_observed: get_global_f107_observed(mjd).ok(),
+                    f107_obs_avg81: get_global_f107_obs_avg81(mjd).ok(),
+                },
+            );
+            #[cfg(test)]
+            {
+                self.days_filled += 1;
+            }
+        }
     }
 
     /// Stored values for a UT1 day.
@@ -1337,90 +1419,66 @@ impl SpaceWeatherCache {
     }
 }
 
-/// [`SpaceWeatherLookup`] reading through a [`SpaceWeatherCache`].
+/// [`SpaceWeatherLookup`] reading through a [`SpaceWeatherStore`].
 ///
-/// The lookup trait takes `&self`, so the mutable cache borrow sits in a
-/// `RefCell`.
-pub(crate) struct CachedSpaceWeather<'a>(RefCell<&'a mut SpaceWeatherCache>);
+/// A day or field the store does not hold is read from the global provider.
+pub(crate) struct TabulatedSpaceWeather<'a>(&'a SpaceWeatherStore);
 
-impl<'a> CachedSpaceWeather<'a> {
-    /// Lookup reading through `cache`.
+impl<'a> TabulatedSpaceWeather<'a> {
+    /// Lookup reading through `store`.
     ///
     /// # Arguments
-    /// - `cache`: Cache to read and fill
+    /// - `store`: Store to read
     ///
     /// # Returns
-    /// - `CachedSpaceWeather`: Lookup borrowing the cache
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// let mut cache = SpaceWeatherCache::new();
-    /// let sw = CachedSpaceWeather::new(&mut cache);
-    /// let rho = density_nrlmsise00_geod_with(&epoch, &geod, &NRLMSISE00Config::default(), &sw)?;
-    /// ```
-    pub(crate) fn new(cache: &'a mut SpaceWeatherCache) -> Self {
-        CachedSpaceWeather(RefCell::new(cache))
+    /// - `TabulatedSpaceWeather`: Lookup borrowing the store
+    pub(crate) fn new(store: &'a SpaceWeatherStore) -> Self {
+        TabulatedSpaceWeather(store)
     }
 
-    /// Cached field of the UT1 day containing `mjd_ut1`, read from the
-    /// provider on first use.
+    /// Stored field of the UT1 day containing `mjd_ut1`, or the provider's
+    /// answer when the store lacks it.
     ///
-    /// The provider is called at `mjd_ut1` itself. Providers resolve these
-    /// fields by `floor(mjd_ut1)`, so the value is the same for the whole day,
-    /// and an error carries the same message as a direct call.
+    /// Providers resolve these fields by `floor(mjd_ut1)`, so the stored value
+    /// equals a direct call anywhere in the day, and the fallback returns the
+    /// same value or error a direct call does.
     ///
     /// # Arguments
     /// - `mjd_ut1`: Modified Julian Date in UT1 [days]
-    /// - `slot`: Selects the field of a [`SpaceWeatherDay`] to read and fill
+    /// - `slot`: Selects the field of a [`SpaceWeatherDay`]
     /// - `fetch`: Provider call returning the field's value at an MJD in UT1
     ///
     /// # Returns
-    /// - `Result<T, BraheError>`: The cached value for the UT1 day, or the error `fetch`
-    ///   returns on a cache miss
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// let ap_daily = sw.field(mjd_ut1, |d| &mut d.ap_daily, get_global_ap_daily)?;
-    /// ```
+    /// - `Result<T, BraheError>`: The stored value, or the result of `fetch`
     fn field<T: Copy>(
         &self,
         mjd_ut1: f64,
-        slot: impl Fn(&mut SpaceWeatherDay) -> &mut Option<T>,
+        slot: impl Fn(&SpaceWeatherDay) -> Option<T>,
         fetch: impl FnOnce(f64) -> Result<T, BraheError>,
     ) -> Result<T, BraheError> {
-        let day = mjd_ut1.floor() as i64;
-        let mut cache = self.0.borrow_mut();
-        if let Some(value) = cache.days.get_mut(&day).and_then(|d| *slot(d)) {
-            return Ok(value);
+        match self.0.days.get(&(mjd_ut1.floor() as i64)).and_then(slot) {
+            Some(value) => Ok(value),
+            None => fetch(mjd_ut1),
         }
-        let value = fetch(mjd_ut1)?;
-        *slot(cache.days.entry(day).or_default()) = Some(value);
-        Ok(value)
     }
 }
 
-impl SpaceWeatherLookup for CachedSpaceWeather<'_> {
+impl SpaceWeatherLookup for TabulatedSpaceWeather<'_> {
     fn ap_daily(&self, mjd_ut1: f64) -> Result<f64, BraheError> {
-        self.field(mjd_ut1, |d| &mut d.ap_daily, get_global_ap_daily)
+        self.field(mjd_ut1, |d| d.ap_daily, get_global_ap_daily)
     }
 
     fn ap(&self, mjd_ut1: f64) -> Result<f64, BraheError> {
-        let ap = self.field(mjd_ut1, |d| &mut d.ap, get_global_ap_all)?;
+        let ap = self.field(mjd_ut1, |d| d.ap, get_global_ap_all)?;
         Ok(ap[FileSpaceWeatherProvider::get_interval_index(mjd_ut1)])
     }
 
     fn f107_observed(&self, mjd_ut1: f64) -> Result<f64, BraheError> {
-        self.field(mjd_ut1, |d| &mut d.f107_observed, get_global_f107_observed)
+        self.field(mjd_ut1, |d| d.f107_observed, get_global_f107_observed)
     }
 
     fn f107_obs_avg81(&self, mjd_ut1: f64) -> Result<f64, BraheError> {
-        self.field(
-            mjd_ut1,
-            |d| &mut d.f107_obs_avg81,
-            get_global_f107_obs_avg81,
-        )
+        self.field(mjd_ut1, |d| d.f107_obs_avg81, get_global_f107_obs_avg81)
     }
 }
 
@@ -1443,7 +1501,7 @@ mod tests {
     use crate::space_weather::{
         FileSpaceWeatherProvider, SpaceWeatherExtrapolation, StaticSpaceWeatherProvider,
         get_global_ap, get_global_ap_daily, get_global_f107_obs_avg81, get_global_f107_observed,
-        get_global_sw_mjd_last_daily_predicted, get_global_sw_mjd_max, get_global_sw_mjd_min,
+        get_global_sw_mjd_last_daily_predicted, get_global_sw_mjd_max,
         set_global_space_weather_provider,
     };
     use crate::utils::testing::{
@@ -2140,6 +2198,7 @@ mod tests {
         let mut inputs = PrecomputedInputs::new(&PrecomputeKey {
             frame_rotation: None,
             ephemeris: None,
+            space_weather: false,
         });
         let t0 = grid_anchor() + 600.0 * 40000.0 + 300.0;
         inputs.ensure(t0, t0 + 3600.0).unwrap();
@@ -2518,14 +2577,16 @@ mod tests {
     }
 
     /// Asserts that every lookup and the NRLMSISE-00 density read through one
-    /// shared cache equal the global-provider path bitwise at each epoch.
-    fn assert_space_weather_cache_matches_global(epochs: &[Epoch]) {
+    /// filled store equal the global-provider path bitwise at each epoch.
+    fn assert_space_weather_store_matches_global(epochs: &[Epoch]) {
         let config = NRLMSISE00Config::default();
         let geod = [-74.0, 40.7, 400e3];
         let x_ecef = Vector3::new(R_EARTH + 400e3, 0.0, 0.0);
-        let mut cache = SpaceWeatherCache::new();
+        let mut store = SpaceWeatherStore::new();
         for epoch in epochs {
-            let sw = CachedSpaceWeather::new(&mut cache);
+            let (first, last) = SpaceWeatherStore::day_range(*epoch, *epoch);
+            store.ensure(first, last);
+            let sw = TabulatedSpaceWeather::new(&store);
             let mjd = epoch.mjd_as_time_system(TimeSystem::UT1);
             for offset in [0.0, -0.125, -1.0, -57.0 / 24.0] {
                 let m = mjd + offset;
@@ -2566,7 +2627,7 @@ mod tests {
 
     #[test]
     #[parallel]
-    fn test_SpaceWeatherCache_matches_provider_file() {
+    fn test_SpaceWeatherStore_matches_provider_file() {
         setup_global_test_eop();
         setup_global_test_space_weather();
         let mut epochs = space_weather_bin_epochs(60384.0);
@@ -2575,12 +2636,12 @@ mod tests {
         epochs.extend(space_weather_bin_epochs(
             get_global_sw_mjd_max().floor() + 30.0,
         ));
-        assert_space_weather_cache_matches_global(&epochs);
+        assert_space_weather_store_matches_global(&epochs);
     }
 
     #[test]
     #[serial]
-    fn test_SpaceWeatherCache_matches_provider_zero_extrapolation() {
+    fn test_SpaceWeatherStore_matches_provider_zero_extrapolation() {
         setup_global_test_eop();
         let _restore = RestoreTestSpaceWeather;
         set_global_space_weather_provider(
@@ -2593,12 +2654,12 @@ mod tests {
         let epochs = monthly_predicted_epochs();
         let last_daily = get_global_sw_mjd_last_daily_predicted();
         assert_eq!(get_global_ap(last_daily + 5.0).unwrap(), 0.0);
-        assert_space_weather_cache_matches_global(&epochs);
+        assert_space_weather_store_matches_global(&epochs);
     }
 
     #[test]
     #[serial]
-    fn test_SpaceWeatherCache_matches_static_provider() {
+    fn test_SpaceWeatherStore_matches_static_provider() {
         setup_global_test_eop();
         let _restore = RestoreTestSpaceWeather;
         set_global_space_weather_provider(StaticSpaceWeatherProvider::from_values(
@@ -2606,12 +2667,13 @@ mod tests {
         ));
         let mut epochs = space_weather_bin_epochs(60384.0);
         epochs.extend(space_weather_bin_epochs(70000.0));
-        assert_space_weather_cache_matches_global(&epochs);
+        assert_space_weather_store_matches_global(&epochs);
     }
 
     #[test]
     #[serial]
-    fn test_SpaceWeatherCache_error_not_cached() {
+    fn test_SpaceWeatherStore_missing_day_falls_back_to_provider() {
+        setup_global_test_eop();
         let _restore = RestoreTestSpaceWeather;
         set_global_space_weather_provider(
             FileSpaceWeatherProvider::from_file(
@@ -2620,21 +2682,70 @@ mod tests {
             )
             .unwrap(),
         );
-        let mjd = get_global_sw_mjd_min() - 10.25;
-        let day = mjd.floor() as i64;
-        let mut cache = SpaceWeatherCache::new();
-        let sw = CachedSpaceWeather::new(&mut cache);
-        let pairs = [
-            (sw.ap_daily(mjd), get_global_ap_daily(mjd)),
-            (sw.ap(mjd), get_global_ap(mjd)),
-            (sw.f107_observed(mjd), get_global_f107_observed(mjd)),
-            (sw.f107_obs_avg81(mjd), get_global_f107_obs_avg81(mjd)),
-        ];
-        for (cached, global) in pairs {
-            let (cached, global) = (cached.unwrap_err(), global.unwrap_err());
-            assert!(matches!(cached, BraheError::SpaceWeatherError(_)));
-            assert_eq!(cached.to_string(), global.to_string());
+        let last = get_global_sw_mjd_last_daily_predicted().floor() as i64;
+        let mut store = SpaceWeatherStore::new();
+        store.ensure(last - 1, last + 2);
+        assert!(store.day(last).unwrap().ap.is_some());
+        for day in [last + 1, last + 2] {
+            assert!(store.day(day).unwrap().ap.is_none());
         }
-        assert!(cache.day(day).is_none());
+
+        let sw = TabulatedSpaceWeather::new(&store);
+        for day in [last, last + 1, last + 2] {
+            let mjd = day as f64 + 0.25;
+            assert_eq!(
+                sw.ap_daily(mjd).map_err(|e| e.to_string()),
+                get_global_ap_daily(mjd).map_err(|e| e.to_string())
+            );
+            assert_eq!(
+                sw.ap(mjd).map_err(|e| e.to_string()),
+                get_global_ap(mjd).map_err(|e| e.to_string())
+            );
+            assert_eq!(
+                sw.f107_observed(mjd).map_err(|e| e.to_string()),
+                get_global_f107_observed(mjd).map_err(|e| e.to_string())
+            );
+            assert_eq!(
+                sw.f107_obs_avg81(mjd).map_err(|e| e.to_string()),
+                get_global_f107_obs_avg81(mjd).map_err(|e| e.to_string())
+            );
+        }
+        assert!(sw.ap(last as f64 + 1.25).is_err());
+
+        let config = NRLMSISE00Config::default();
+        let x_ecef = Vector3::new(R_EARTH + 400e3, 0.0, 0.0);
+        for day in [last, last + 1, last + 2] {
+            let epoch = Epoch::from_mjd(day as f64 + 0.25, TimeSystem::UT1);
+            let tabulated = density_nrlmsise00_with(&epoch, x_ecef, &config, &sw);
+            let direct = density_nrlmsise00(&epoch, x_ecef, &config);
+            match (tabulated, direct) {
+                (Ok(a), Ok(b)) => assert_eq!(a.to_bits(), b.to_bits()),
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                (a, b) => panic!("mismatch: {a:?} vs {b:?}"),
+            }
+        }
+    }
+
+    #[test]
+    #[parallel]
+    fn test_SpaceWeatherStore_day_range_includes_history() {
+        setup_global_test_eop();
+        let e = Epoch::from_mjd(60384.25, TimeSystem::UT1);
+        assert_eq!(SpaceWeatherStore::day_range(e, e + 86400.0), (60381, 60385));
+        assert_eq!(SpaceWeatherStore::day_range(e + 86400.0, e), (60381, 60385));
+    }
+
+    #[test]
+    #[parallel]
+    fn test_SpaceWeatherStore_ensure_fills_only_missing_days() {
+        setup_global_test_space_weather();
+        let mut store = SpaceWeatherStore::new();
+        assert!(!store.holds(60381, 60385));
+        store.ensure(60381, 60385);
+        assert!(store.holds(60381, 60385));
+        assert!(!store.holds(60383, 60387));
+        store.ensure(60383, 60387);
+        assert!(store.holds(60383, 60387));
+        assert_eq!(store.days_filled, 5 + 2);
     }
 }

@@ -42,8 +42,7 @@ use crate::orbit_dynamics::{
 };
 use crate::propagators::force_model_config::{EphemerisSource, PermanentTideConfig};
 use crate::propagators::precomputed_inputs::{
-    CachedSpaceWeather, ChannelRole, PrecomputeKey, PrecomputedInputs, SpaceWeatherCache,
-    resolve_sun_moon_eci,
+    ChannelRole, PrecomputeKey, PrecomputedInputs, TabulatedSpaceWeather, resolve_sun_moon_eci,
 };
 use crate::propagators::tide_field::TideField;
 use crate::propagators::{
@@ -1049,8 +1048,6 @@ impl DNumericalOrbitPropagator {
             force_config.central_body.clone(),
             force_config.frame_transform.clone(),
         )));
-        let space_weather = SpaceWeatherCache::applies(&force_config)
-            .then(|| Arc::new(Mutex::new(SpaceWeatherCache::new())));
 
         // Build shared dynamics function (includes additional_dynamics)
         let shared_dynamics = Self::build_shared_dynamics(
@@ -1063,7 +1060,6 @@ impl DNumericalOrbitPropagator {
             third_body_gravity_models,
             precomputed.clone(),
             Arc::clone(&rotation_cache),
-            space_weather,
         );
 
         // Wrap for main integrator
@@ -1751,9 +1747,6 @@ impl DNumericalOrbitPropagator {
     /// not bracket the evaluation epoch, then reads the central-body rotation
     /// from it through `rotation_cache` and the tabulated ephemerides through
     /// `compute_dynamics`.
-    ///
-    /// `space_weather` is the propagator's space-weather cache, present when
-    /// the force model caches space weather and drag uses NRLMSISE-00.
     #[allow(clippy::too_many_arguments)]
     fn build_shared_dynamics(
         epoch_initial: Epoch,
@@ -1765,7 +1758,6 @@ impl DNumericalOrbitPropagator {
         third_body_gravity_models: Vec<Option<Arc<GravityModel>>>,
         precomputed: Option<Arc<Mutex<Arc<PrecomputedInputs>>>>,
         rotation_cache: Arc<Mutex<RotationCache>>,
-        space_weather: Option<Arc<Mutex<SpaceWeatherCache>>>,
     ) -> SharedDynamics {
         // Rotation caches for bodies that carry a body-fixed force model but
         // are not the central body: third-body entries with extended gravity,
@@ -1845,7 +1837,6 @@ impl DNumericalOrbitPropagator {
                     r_i2b,
                     &attributed_caches,
                     inputs.as_deref(),
-                    space_weather.as_deref(),
                 )?;
 
                 // Widen the orbital derivative to the full state dimension.
@@ -2007,8 +1998,8 @@ impl DNumericalOrbitPropagator {
     ///
     /// When `precomputed` holds an ephemeris channel for a force-model site,
     /// that site uses the channel's interpolated value; every other site
-    /// queries its ephemeris directly. When `space_weather` is present,
-    /// NRLMSISE-00 drag reads space weather through it.
+    /// queries its ephemeris directly. When `precomputed` holds a space-weather
+    /// store, NRLMSISE-00 drag reads space weather through it.
     #[allow(clippy::too_many_arguments)]
     fn compute_dynamics(
         t: f64,
@@ -2022,7 +2013,6 @@ impl DNumericalOrbitPropagator {
         r_i2b: SMatrix3,
         attributed_caches: &[(i32, Arc<Mutex<RotationCache>>)],
         precomputed: Option<&PrecomputedInputs>,
-        space_weather: Option<&Mutex<SpaceWeatherCache>>,
     ) -> Result<Vector6<f64>, BraheError> {
         // Convert relative time to absolute Epoch
         let epoch = epoch_initial + t;
@@ -2221,10 +2211,9 @@ impl DNumericalOrbitPropagator {
                 AtmosphericModel::NRLMSISE00(cfg) => {
                     // NRLMSISE00 requires ECEF position
                     let r_ecef = r_i2b_drag * r_drag;
-                    match space_weather {
-                        Some(cache) => {
-                            let mut cache = cache.lock().unwrap();
-                            let sw = CachedSpaceWeather::new(&mut cache);
+                    match precomputed.and_then(|p| p.space_weather()) {
+                        Some(store) => {
+                            let sw = TabulatedSpaceWeather::new(store);
                             density_nrlmsise00_with(&epoch, r_ecef, cfg, &sw)
                         }
                         None => density_nrlmsise00(&epoch, r_ecef, cfg),
@@ -4052,6 +4041,7 @@ mod tests {
         ParameterSource, SolarRadiationPressureConfiguration, ThirdBody, ThirdBodyConfiguration,
         TidesConfiguration,
     };
+    use crate::propagators::precomputed_inputs::SpaceWeatherStore;
     use crate::propagators::precomputed_inputs::{NodeRange, PrecomputeKey};
     use crate::propagators::traits::DStatePropagator;
     use crate::propagators::{IntegratorMethod, PrecomputeConfig, VariationalConfig};
@@ -16427,5 +16417,45 @@ mod tests {
         }));
         let uncached = run(None);
         assert_eq!(cached, uncached);
+    }
+
+    #[test]
+    #[parallel]
+    fn test_precompute_space_weather_not_filled_at_construction() {
+        setup_global_test_eop();
+        setup_global_test_space_weather();
+        crate::utils::testing::setup_global_test_spice();
+        let (epoch, state) = precompute_test_epoch_state();
+        let mut prop = DNumericalOrbitPropagator::new(
+            epoch,
+            state,
+            NumericalPropagationConfig::default(),
+            ForceModelConfig {
+                precompute: Some(PrecomputeConfig {
+                    frame_rotation_step: None,
+                    ephemeris_step: None,
+                    cache_space_weather: true,
+                    frame_rotation_interpolation: InterpolationMethod::Linear,
+                    ephemeris_interpolation: InterpolationMethod::Linear,
+                }),
+                ..ForceModelConfig::default()
+            },
+            Some(default_test_params()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let store = prop.precomputed_inputs().unwrap();
+        let (first, last) = SpaceWeatherStore::day_range(epoch, epoch + 3600.0);
+        assert!(!store.space_weather().unwrap().holds(first, first));
+        assert!(!store.space_weather().unwrap().holds(last, last));
+
+        prop.propagate_to(epoch + 3600.0).unwrap();
+        let store = prop.precomputed_inputs().unwrap();
+        let sw = store.space_weather().unwrap();
+        assert!(sw.holds(first, last));
+        assert!(!sw.holds(first - 1, first - 1));
+        assert!(!sw.holds(last + 1, last + 1));
     }
 }

@@ -3543,19 +3543,12 @@ impl PyKeplerianPropagator {
 /// group is propagated in parallel; results are written back to the original objects
 /// in place, preserving their order.
 ///
-/// Before propagating, `NumericalOrbitPropagator` instances whose `PrecomputeConfig`
-/// holds no shared `PrecomputeTable` adopt one common table, and instances are grouped
-/// by the table they read. For each group the tables are extended once per distinct
-/// precompute need over the union of only the spans of the members that have that need,
-/// so the group evaluates each table node once, and each member then reads the table
-/// over its own span. Members without a user table have already adopted the common
-/// table when the call raises an error. Tables are built over the requested span of every
-/// propagator not already terminated when the call starts, before any propagator
-/// processes events, so a propagator that an event stops at or after its start epoch
-/// still contributes its span, and an EOP or SPICE coverage error for that span can be
-/// returned where serial `propagate_to` would not reach it. A terminated propagator
-/// remains at the epoch where it stopped;
-/// every other propagator reaches the target epoch.
+/// `NumericalOrbitPropagator` instances without a `PrecomputeConfig.table` share one
+/// common table, and instances with a table are grouped by that table. Each table is
+/// extended once over the spans of its propagators before any of them propagates, so an
+/// EOP or SPICE coverage error can be raised for a span an event would have cut short.
+/// A terminated propagator remains at the epoch where it stopped; every other propagator
+/// reaches the target epoch.
 ///
 /// Note: `NumericalPropagator` (with user-defined Python dynamics) is NOT supported because
 /// Python callbacks cannot safely execute in parallel due to the GIL. Use `NumericalOrbitPropagator`
@@ -4773,9 +4766,10 @@ impl PyTidesConfiguration {
 /// ones, and its results are bit-identical to those of a propagator with a
 /// private table. Each store holds one contiguous span of nodes, so a request
 /// far outside that span replaces it, and propagators extending the same store
-/// concurrently can compute the same nodes more than once. Frame-rotation nodes are held per grid step and shared by every
-/// interpolation method; ephemeris nodes are held per query (body, center, and
-/// ephemeris source), grid step, and whether derivatives are stored
+/// concurrently can compute the same nodes more than once. Frame-rotation
+/// nodes are held per time step and shared by every interpolation method;
+/// ephemeris nodes are held per query (body, center, and ephemeris source),
+/// time step, and whether derivatives are stored
 /// (``HERMITE_CUBIC``); space-weather values are held per UT1 day. Propagators
 /// with different force models can therefore share one table and reuse the
 /// nodes their models have in common.
@@ -4904,7 +4898,7 @@ impl PyPrecomputeTable {
 ///     frame_rotation_interpolation (InterpolationMethod): Interpolation of the
 ///         frame-rotation table
 ///     ephemeris_interpolation (InterpolationMethod): Interpolation of the ephemeris table
-///     table (PrecomputeTable or None): Shared table, or None for a private table
+///     table (PrecomputeTable or None): Shared table, or None for a table per propagator
 ///
 /// Example:
 ///     ```python
@@ -5066,8 +5060,8 @@ impl PyPrecomputeConfig {
     ///
     /// Returns:
     ///     PrecomputeTable | None: Shared table referring to the same underlying
-    ///         nodes as the configuration, or None if each propagator builds a
-    ///         private table.
+    ///         nodes as the configuration, or None if each propagator builds its
+    ///         own table.
     #[getter]
     fn table(&self) -> Option<PyPrecomputeTable> {
         self.config
@@ -5076,7 +5070,7 @@ impl PyPrecomputeConfig {
             .map(|table| PyPrecomputeTable { table })
     }
 
-    /// Set the shared precompute table (None for a private table per propagator).
+    /// Set the shared precompute table (None for a table per propagator).
     #[setter]
     fn set_table(&mut self, table: Option<PyPrecomputeTable>) {
         self.config.table = table.map(|t| t.table);

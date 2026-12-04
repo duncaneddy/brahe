@@ -1617,10 +1617,11 @@ impl Drop for Checkout<'_> {
 /// missing ones, and its results are bit-identical to those of a propagator
 /// with a table of its own. Each store holds one contiguous span of nodes, so
 /// a request far outside that span replaces it, and propagators extending the
-/// same store concurrently can compute the same nodes more than once. Frame-rotation nodes are held per grid step and
-/// shared by every interpolation method; ephemeris nodes are held per query
-/// (body, center and ephemeris source), grid step and whether derivatives are
-/// stored (`HermiteCubic`); space-weather values are held per UT1 day.
+/// same store concurrently can compute the same nodes more than once.
+/// Frame-rotation nodes are held per time step and shared by every
+/// interpolation method; ephemeris nodes are held per query (body, center and
+/// ephemeris source), time step and whether derivatives are stored
+/// (`HermiteCubic`); space-weather values are held per UT1 day.
 /// Propagators with different force models can therefore share one table and
 /// reuse the nodes their models have in common.
 ///

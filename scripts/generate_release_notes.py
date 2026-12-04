@@ -108,13 +108,15 @@ def is_skip(pr: PRInfo) -> bool:
 def parse_pr_sections(body: str) -> dict[str, list[str]]:
     """Extract `### <Section>` blocks of bullet entries from a PR body.
 
-    Tolerates header suffixes (e.g. `### Deprecated / Future Warning`) and ignores
-    HTML-comment placeholders. Returns {section_name: [entry, ...]} for sections
-    that have at least one non-comment bullet.
+    Tolerates header suffixes (e.g. `### Deprecated / Future Warning`), CRLF line
+    endings, and blank lines around bullets, and ignores HTML-comment placeholders.
+    Returns {section_name: [entry, ...]} for sections that have at least one
+    non-comment bullet.
     """
+    body = body.replace("\r\n", "\n").replace("\r", "\n")
     out: dict[str, list[str]] = {}
     for section in SECTIONS:
-        pattern = rf"###\s+{section}[^\n]*\n((?:- (?!<!--).*\n?)*)"
+        pattern = rf"###\s+{section}[^\n]*\n((?:[ \t]*\n|- (?!<!--).*\n?)*)"
         m = re.search(pattern, body, re.IGNORECASE)
         if not m:
             continue

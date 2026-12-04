@@ -529,7 +529,6 @@ features = [
   "navigation.instant",
   "navigation.tabs",
   "navigation.tabs.sticky",
-  "navigation.expand",
   "navigation.indexes",
   "navigation.tracking",
   "navigation.top",

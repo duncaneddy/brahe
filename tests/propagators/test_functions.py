@@ -21,6 +21,7 @@ from brahe import (
     NumericalPropagationConfig,
     NumericalPropagator,
     PrecomputeConfig,
+    PrecomputeTable,
     SGPPropagator,
     ThirdBody,
     TimeEvent,
@@ -473,17 +474,37 @@ def test_par_propagate_to_numerical_orbit_with_events():
         )
 
 
-def _precompute_propagator(epoch):
+def _precompute_propagator(epoch, table=None):
     oe = np.array([R_EARTH + 500e3, 0.001, 97.8, 15.0, 30.0, 45.0])
     state = state_koe_to_eci(oe, AngleFormat.DEGREES)
     force_config = ForceModelConfig.earth_gravity()
-    force_config.precompute = PrecomputeConfig(frame_rotation_step=600.0)
+    force_config.precompute = PrecomputeConfig(frame_rotation_step=600.0, table=table)
     config = NumericalPropagationConfig(
         IntegrationMethod.RK4,
         IntegratorConfig.fixed_step(30.0),
         VariationalConfig(),
     )
     return NumericalOrbitPropagator(epoch, state, config, force_config, None)
+
+
+def test_par_propagate_to_user_table_shared_outside_call():
+    """A propagator built on a user table outside the call reads the table the
+    member on that table extended, and every propagator matches a private
+    serial twin"""
+    t0 = Epoch.from_datetime(2024, 1, 1, 12, 0, 0.0, 0.0, TimeSystem.UTC)
+    target = t0 + 3600.0
+    table = PrecomputeTable()
+    outside = _precompute_propagator(t0, table)
+    props = [_precompute_propagator(t0), _precompute_propagator(t0, table)]
+    serial = _precompute_propagator(t0)
+
+    par_propagate_to(props, target)
+    outside.propagate_to(target)
+    serial.propagate_to(target)
+
+    for prop in [*props, outside]:
+        assert prop.current_epoch() == target
+        assert np.array_equal(prop.current_state(), serial.current_state())
 
 
 def test_par_propagate_to_precompute_matches_serial():

@@ -468,7 +468,38 @@ The example below propagates a LEO orbit for one day with and without both table
         --8<-- "./docs/outputs/numerical_propagation/precomputed_inputs.rs.txt"
         ```
 
-`PrecomputeConfig` also carries `cache_space_weather`, which applies when drag uses NRLMSISE-00. Each day is read from the global space-weather provider the first time it is needed. Later density calls on that day use the stored values instead of going through the shared global provider and its lock, so propagators running in parallel do not contend on that lock.
+#### Sharing a Table
+
+`PrecomputeConfig.table` takes a `PrecomputeTable` that every propagator built from that configuration reads and extends in place, so propagators propagated one after another compute each node once instead of once per propagator. Results are identical to those without a shared table. Without a `table`, each propagator creates its own table, unless it is propagated with `par_propagate_to`.
+
+The table stores nodes per kind of input: frame-rotation nodes by time step, ephemeris nodes by body query (including the ephemeris source), time step, and derivative flag, and space-weather values by UT1 day. Propagators with different force models can therefore share one table and reuse what their models have in common. A Sun and Moon model propagated after a Sun-only model reads the Sun nodes already in the table and adds only the Moon nodes. Space-weather days are stored from three days before the start of the span to the end day.
+
+The table does not detect changes to the global EOP provider, the global space-weather provider, or the loaded SPICE kernels. `PrecomputeTable.clear()` drops every node and must be called after any of them change. The example below propagates three LEO orbits with a Sun-only model and a Sun and Moon model against one table, compares each with a private-table twin, runs a parallel propagation, and clears the table.
+
+=== "Python"
+
+    ``` python
+    --8<-- "./examples/numerical_propagation/shared_precompute_table.py:8"
+    ```
+
+=== "Rust"
+
+    ``` rust
+    --8<-- "./examples/numerical_propagation/shared_precompute_table.rs:4"
+    ```
+
+??? example "Output"
+    === "Python"
+        ```
+        --8<-- "./docs/outputs/numerical_propagation/shared_precompute_table.py.txt"
+        ```
+
+    === "Rust"
+        ```
+        --8<-- "./docs/outputs/numerical_propagation/shared_precompute_table.rs.txt"
+        ```
+
+`PrecomputeConfig` also carries `cache_space_weather`, which applies when drag uses NRLMSISE-00. The UT1 days covering each propagated span, plus three days of history, are read from the global space-weather provider once and shared through the table. Density calls use the stored values instead of going through the shared global provider and its lock, so propagators running in parallel do not contend on that lock.
 
 !!! warning "Global data during propagation"
     The tables and the cache read the global EOP provider, the loaded SPICE kernels, and the global space-weather provider. Changing that data during a propagation is the caller's responsibility. Nodes are built for the whole requested span plus the nodes interpolation reads around it, so near the end of EOP or SPICE coverage a propagation with the option can return a coverage error that the same propagation without it would not.

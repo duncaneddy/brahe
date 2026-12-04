@@ -78,6 +78,7 @@ fn main() {
             cache_space_weather: false,
             frame_rotation_interpolation: bh::InterpolationMethod::Lagrange { degree: 3 },
             ephemeris_interpolation: bh::InterpolationMethod::HermiteCubic,
+            table: None,
         }),
         ..precomputed_config.clone()
     });

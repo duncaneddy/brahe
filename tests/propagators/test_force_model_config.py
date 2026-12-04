@@ -24,6 +24,7 @@ from brahe import (
     OccultingBody,
     ParameterSource,
     PrecomputeConfig,
+    PrecomputeTable,
     ThirdBody,
     ThirdBodyConfiguration,
     ZonalHarmonicsDegree,
@@ -1129,3 +1130,32 @@ def test_force_model_config_validate_precompute_interpolation_rejected(
     )
     with pytest.raises(RuntimeError, match=field):
         config.validate()
+
+
+def test_precompute_config_table_roundtrip():
+    table = PrecomputeTable()
+    cfg = PrecomputeConfig(table=table)
+    assert isinstance(cfg.table, PrecomputeTable)
+    assert PrecomputeConfig().table is None
+
+    cfg.table = None
+    assert cfg.table is None
+    cfg.table = table
+    assert cfg.table is not None
+
+    force_config = ForceModelConfig(precompute=cfg)
+    assert force_config.precompute.table is not None
+
+
+def test_precompute_config_eq_ignores_table():
+    assert PrecomputeConfig() == PrecomputeConfig(table=PrecomputeTable())
+    assert PrecomputeConfig() != PrecomputeConfig(ephemeris_step=30.0)
+    assert PrecomputeConfig() != PrecomputeConfig(
+        ephemeris_interpolation=InterpolationMethod.HERMITE_CUBIC
+    )
+
+
+def test_precompute_table_repr_and_clear():
+    table = PrecomputeTable()
+    assert repr(table).startswith("PrecomputeTable")
+    table.clear()

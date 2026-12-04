@@ -41,6 +41,7 @@ from brahe import (
     ParameterSource,
     PermanentTideConfig,
     PrecomputeConfig,
+    PrecomputeTable,
     SolarRadiationPressureConfiguration,
     SolidTideConfig,
     StaticSpaceWeatherProvider,
@@ -7288,3 +7289,250 @@ def test_precompute_space_weather_cache_error_matches_provider(
     no_drag = _space_weather_cache_final_state(start_mjd, False, drag=False)
     assert np.array_equal(cached, uncached)
     assert np.array_equal(cached, no_drag)
+
+
+# =============================================================================
+# Shared precompute tables
+# =============================================================================
+
+
+def _shared_table_state(i=0):
+    oe = np.array(
+        [R_EARTH + 500e3 + 20e3 * i, 0.001, 97.8, 15.0, 30.0, 45.0 + 30.0 * i]
+    )
+    return state_koe_to_eci(oe, AngleFormat.DEGREES)
+
+
+def _shared_table_epoch():
+    return Epoch.from_datetime(2024, 1, 1, 12, 0, 0.0, 0.0, TimeSystem.UTC)
+
+
+def _full_force_prop(epoch, state, precompute):
+    force_config = ForceModelConfig.default()
+    force_config.precompute = precompute
+    return NumericalOrbitPropagator(
+        epoch,
+        state,
+        _precompute_rk4_config(),
+        force_config,
+        np.array([1000.0, 10.0, 2.2, 10.0, 1.3]),
+    )
+
+
+def _third_body_prop(bodies, precompute):
+    force_config = ForceModelConfig(
+        gravity=GravityConfiguration.point_mass(),
+        third_body=bodies,
+        precompute=precompute,
+    )
+    return NumericalOrbitPropagator(
+        _shared_table_epoch(),
+        _shared_table_state(),
+        _precompute_rk4_config(),
+        force_config,
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        InterpolationMethod.LINEAR,
+        InterpolationMethod.lagrange(3),
+        InterpolationMethod.HERMITE_CUBIC,
+    ],
+)
+def test_precompute_shared_table_matches_private(
+    method, naif_cache_setup, sw_test_filepath
+):
+    set_global_space_weather_provider(
+        FileSpaceWeatherProvider.from_file(sw_test_filepath, "Hold")
+    )
+    t0 = _shared_table_epoch()
+    target = t0 + 6.0 * 3600.0
+    frame_method = (
+        InterpolationMethod.LINEAR
+        if method == InterpolationMethod.HERMITE_CUBIC
+        else method
+    )
+    table = PrecomputeTable()
+    private = PrecomputeConfig(
+        frame_rotation_interpolation=frame_method, ephemeris_interpolation=method
+    )
+    shared = PrecomputeConfig(
+        frame_rotation_interpolation=frame_method,
+        ephemeris_interpolation=method,
+        table=table,
+    )
+
+    for i in range(5):
+        on_table = _full_force_prop(t0, _shared_table_state(i), shared)
+        own = _full_force_prop(t0, _shared_table_state(i), private)
+        on_table.propagate_to(target)
+        own.propagate_to(target)
+        assert np.array_equal(on_table.current_state(), own.current_state())
+
+
+def test_precompute_shared_table_cross_model_serial(naif_cache_setup):
+    t0 = _shared_table_epoch()
+    shared = PrecomputeConfig(table=PrecomputeTable())
+
+    sun_only = _third_body_prop([ThirdBody.SUN], shared)
+    sun_only.propagate_to(t0 + 3600.0)
+    sun_moon = _third_body_prop([ThirdBody.SUN, ThirdBody.MOON], shared)
+    sun_moon.propagate_to(t0 + 7200.0)
+
+    private = PrecomputeConfig()
+    sun_only_twin = _third_body_prop([ThirdBody.SUN], private)
+    sun_only_twin.propagate_to(t0 + 3600.0)
+    sun_moon_twin = _third_body_prop([ThirdBody.SUN, ThirdBody.MOON], private)
+    sun_moon_twin.propagate_to(t0 + 7200.0)
+
+    assert np.array_equal(sun_only.current_state(), sun_only_twin.current_state())
+    assert np.array_equal(sun_moon.current_state(), sun_moon_twin.current_state())
+
+
+def test_precompute_shared_table_backward(naif_cache_setup, sw_test_filepath):
+    set_global_space_weather_provider(
+        FileSpaceWeatherProvider.from_file(sw_test_filepath, "Hold")
+    )
+    t0 = _shared_table_epoch()
+    shared = PrecomputeConfig(table=PrecomputeTable())
+
+    forward = _full_force_prop(t0, _shared_table_state(), shared)
+    forward.propagate_to(t0 + 3600.0)
+    start = forward.current_state()
+
+    backward = _full_force_prop(t0 + 3600.0, start, shared)
+    backward.propagate_to(t0 - 3600.0)
+    twin = _full_force_prop(t0 + 3600.0, start, PrecomputeConfig())
+    twin.propagate_to(t0 - 3600.0)
+
+    assert backward.current_epoch() == t0 - 3600.0
+    assert np.array_equal(backward.current_state(), twin.current_state())
+
+
+def test_precompute_shared_table_clear_between_calls():
+    t0 = _shared_table_epoch()
+    table = PrecomputeTable()
+    shared = _precompute_rotation_only()
+    shared.table = table
+    prop = _precompute_propagator(shared)
+    twin = _precompute_propagator(_precompute_rotation_only())
+
+    prop.propagate_to(t0 + 3600.0)
+    twin.propagate_to(t0 + 3600.0)
+    table.clear()
+
+    prop.propagate_to(t0 + 7200.0)
+    twin.propagate_to(t0 + 7200.0)
+    assert np.array_equal(prop.current_state(), twin.current_state())
+
+
+def test_precompute_shared_table_retained_advancing_windows_extend_in_place(
+    naif_cache_setup, sw_test_filepath
+):
+    set_global_space_weather_provider(
+        FileSpaceWeatherProvider.from_file(sw_test_filepath, "Hold")
+    )
+    t0 = _shared_table_epoch()
+    shared = PrecomputeConfig(table=PrecomputeTable())
+    windows = [(t0, t0 + 3600.0), (t0 + 3600.0, t0 + 7200.0)]
+
+    retained = []
+    for start, end in windows:
+        on_table = _full_force_prop(start, _shared_table_state(), shared)
+        own = _full_force_prop(start, _shared_table_state(), PrecomputeConfig())
+        on_table.propagate_to(end)
+        own.propagate_to(end)
+        assert np.array_equal(on_table.current_state(), own.current_state())
+        retained.append(on_table)
+
+
+def _nrlmsise_drag_prop(precompute):
+    force_config = ForceModelConfig.earth_gravity()
+    force_config.drag = DragConfiguration(
+        model=AtmosphericModel.nrlmsise00(NRLMSISE00Config()),
+        area=ParameterSource.value(10.0),
+        cd=ParameterSource.value(2.2),
+    )
+    force_config.mass = ParameterSource.value(1000.0)
+    force_config.precompute = precompute
+    return NumericalOrbitPropagator(
+        _shared_table_epoch(),
+        _shared_table_state(),
+        _precompute_rk4_config(),
+        force_config,
+        None,
+    )
+
+
+def test_precompute_shared_table_clear_picks_up_provider_change(
+    restore_test_space_weather, sw_test_filepath
+):
+    set_global_space_weather_provider(
+        FileSpaceWeatherProvider.from_file(sw_test_filepath, "Hold")
+    )
+    target = _shared_table_epoch() + 3600.0
+    table = PrecomputeTable()
+
+    def space_weather_only(table=None):
+        return PrecomputeConfig(
+            frame_rotation_step=None,
+            ephemeris_step=None,
+            cache_space_weather=True,
+            table=table,
+        )
+
+    prop = _nrlmsise_drag_prop(space_weather_only(table))
+    prop.propagate_to(target)
+    before = prop.current_state()
+
+    set_global_space_weather_provider(
+        StaticSpaceWeatherProvider.from_values(6.0, 80.0, 250.0, 250.0, 200)
+    )
+    stale = _nrlmsise_drag_prop(space_weather_only(table))
+    stale.propagate_to(target)
+    assert np.array_equal(stale.current_state(), before)
+
+    table.clear()
+    prop.reset()
+    prop.propagate_to(target)
+    fresh = _nrlmsise_drag_prop(space_weather_only())
+    fresh.propagate_to(target)
+    assert not np.array_equal(fresh.current_state(), before)
+    assert np.array_equal(prop.current_state(), fresh.current_state())
+
+
+def test_precompute_shared_table_unused_when_nothing_applies(naif_cache_setup):
+    t0 = _shared_table_epoch()
+    table = PrecomputeTable()
+
+    def low_precision(body):
+        return ThirdBodyConfiguration(
+            body, ephemeris_source=EphemerisSource.LowPrecision
+        )
+
+    def build(precompute):
+        return NumericalOrbitPropagator(
+            t0,
+            _shared_table_state(),
+            _precompute_rk4_config(),
+            ForceModelConfig(
+                gravity=GravityConfiguration.point_mass(),
+                frame_transform=FrameTransformationModel.EARTH_ROTATION_ONLY,
+                third_body=[
+                    low_precision(ThirdBody.SUN),
+                    low_precision(ThirdBody.MOON),
+                ],
+                precompute=precompute,
+            ),
+            None,
+        )
+
+    prop = build(PrecomputeConfig(table=table))
+    twin = build(PrecomputeConfig())
+    prop.propagate_to(t0 + 3600.0)
+    twin.propagate_to(t0 + 3600.0)
+    assert prop.current_epoch() == t0 + 3600.0
+    assert np.array_equal(prop.current_state(), twin.current_state())

@@ -3543,15 +3543,12 @@ impl PyKeplerianPropagator {
 /// group is propagated in parallel; results are written back to the original objects
 /// in place, preserving their order.
 ///
-/// Before propagating, `NumericalOrbitPropagator` instances with matching precompute
-/// settings are grouped, and each group shares one set of precomputed tables
-/// covering its members' spans, so the group evaluates each table node once. Tables
-/// are built over the requested span of every propagator not already terminated when
-/// the call starts, before any propagator processes events, so a propagator that an
-/// event stops at or after its start epoch still contributes its span, and an EOP or
-/// SPICE coverage error for that span can be returned where serial `propagate_to`
-/// would not reach it. A terminated propagator remains at the epoch where it stopped;
-/// every other propagator reaches the target epoch.
+/// `NumericalOrbitPropagator` instances without a `PrecomputeConfig.table` share one
+/// common table, and instances with a table are grouped by that table. Each table is
+/// extended once over the spans of its propagators before any of them propagates, so an
+/// EOP or SPICE coverage error can be raised for a span an event would have cut short.
+/// A terminated propagator remains at the epoch where it stopped; every other propagator
+/// reaches the target epoch.
 ///
 /// Note: `NumericalPropagator` (with user-defined Python dynamics) is NOT supported because
 /// Python callbacks cannot safely execute in parallel due to the GIL. Use `NumericalOrbitPropagator`
@@ -4760,9 +4757,89 @@ impl PyTidesConfiguration {
     }
 }
 
+/// Shared table of precomputed force-model inputs.
+///
+/// Holds frame-rotation, ephemeris, and space-weather nodes on an absolute
+/// time grid. Propagators built from ``PrecomputeConfig`` objects whose
+/// ``table`` is the same table read and extend the same nodes: a propagator
+/// reuses the nodes the table holds for its span and computes the missing
+/// ones, and its results are bit-identical to those of a propagator with a
+/// private table. Each store holds one contiguous span of nodes, so a request
+/// far outside that span replaces it, and propagators extending the same store
+/// concurrently can compute the same nodes more than once. Frame-rotation
+/// nodes are held per time step and shared by every interpolation method;
+/// ephemeris nodes are held per query (body, center, and ephemeris source),
+/// time step, and whether derivatives are stored
+/// (``HERMITE_CUBIC``); space-weather values are held per UT1 day. Propagators
+/// with different force models can therefore share one table and reuse the
+/// nodes their models have in common.
+///
+/// The table can be shared by propagators run in parallel threads.
+///
+/// Node values come from the global EOP provider, the global space-weather
+/// provider, and the loaded SPICE kernels at the time each node is computed.
+/// The table does not detect changes to them: call ``clear()`` after changing
+/// any of them.
+///
+/// Example:
+///     ```python
+///     import brahe as bh
+///
+///     table = bh.PrecomputeTable()
+///     config = bh.PrecomputeConfig(table=table)
+///     assert config.table is not None
+///
+///     table.clear()
+///     ```
+#[pyclass(module = "brahe._brahe", frozen, from_py_object)]
+#[pyo3(name = "PrecomputeTable")]
+#[derive(Clone)]
+pub struct PyPrecomputeTable {
+    pub table: propagators::PrecomputeTable,
+}
+
+#[pymethods]
+impl PyPrecomputeTable {
+    /// Create an empty shared precompute table.
+    ///
+    /// Returns:
+    ///     PrecomputeTable: Table holding no nodes.
+    #[new]
+    fn new() -> Self {
+        Self {
+            table: propagators::PrecomputeTable::new(),
+        }
+    }
+
+    /// Drop every node held by the table.
+    ///
+    /// Propagators holding this table repopulate it on their next
+    /// propagation. Call after changing the global EOP provider, the global
+    /// space-weather provider, or the loaded SPICE kernels. Clearing the table
+    /// replaces only its nodes: a propagator that continues from its current
+    /// state also keeps integrator and tide-model state computed from the
+    /// previous providers, so build new propagators to propagate entirely from
+    /// the new data.
+    ///
+    /// Example:
+    ///     ```python
+    ///     import brahe as bh
+    ///
+    ///     table = bh.PrecomputeTable()
+    ///     table.clear()
+    ///     ```
+    fn clear(&self) {
+        self.table.clear();
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{:?}", self.table)
+    }
+}
+
 /// Precomputed force-model input configuration.
 ///
-/// Tabulates inputs that depend only on time, once per propagator, and
+/// Tabulates inputs that depend only on time once for each table, and
 /// interpolates them at the exact epoch of every dynamics call. Assigning an
 /// instance to ``ForceModelConfig.precompute`` enables the tables; the default
 /// ``None`` computes every input at each call.
@@ -4775,10 +4852,10 @@ impl PyTidesConfiguration {
 /// ``FrameTransformationModel.FULL_EARTH_ROTATION``.
 ///
 /// ``ephemeris_step`` sets the node spacing of the Sun, Moon, and planet
-/// ephemeris table, and ``cache_space_weather`` enables a per-propagator
-/// space-weather cache for NRLMSISE-00 drag. After the first lookup of a day,
-/// density calls on that day read the cache instead of the shared global
-/// provider and its lock.
+/// ephemeris table, and ``cache_space_weather`` enables a space-weather store
+/// for NRLMSISE-00 drag: the UT1 days covering each propagated span, plus 3
+/// days of history, are read from the global space-weather provider once and
+/// shared through the table, so density calls skip the provider and its lock.
 ///
 /// Values between nodes are interpolated with each table's
 /// ``InterpolationMethod``, ``LINEAR`` by default. The method sets how many
@@ -4800,8 +4877,9 @@ impl PyTidesConfiguration {
 ///         table [s]. Must be finite and positive. None disables the table. Default is 600.0.
 ///     ephemeris_step (float | None, optional): Node spacing of the ephemeris table [s].
 ///         Must be finite and positive. None disables the table. Default is 60.0.
-///     cache_space_weather (bool, optional): Memoize NRLMSISE-00 space-weather
-///         values per UT1 day for each propagator. Default is True.
+///     cache_space_weather (bool, optional): Read the NRLMSISE-00 space-weather values
+///         for the UT1 days covering each propagated span, plus 3 days of history, from
+///         the global provider once and share them through the table. Default is True.
 ///     frame_rotation_interpolation (InterpolationMethod, optional): Interpolation of the
 ///         bias-precession-nutation and polar-motion matrices, elementwise. ``LINEAR`` or
 ///         ``lagrange(degree)`` with ``1 <= degree <= 15``. Default is
@@ -4809,6 +4887,9 @@ impl PyTidesConfiguration {
 ///     ephemeris_interpolation (InterpolationMethod, optional): Interpolation of the
 ///         ephemeris channels. ``LINEAR``, ``lagrange(degree)`` with ``1 <= degree <= 15``,
 ///         or ``HERMITE_CUBIC``. Default is ``InterpolationMethod.LINEAR``.
+///     table (PrecomputeTable | None, optional): Shared table that every propagator built
+///         from this configuration reads and extends. None gives each propagator a private
+///         table. Ignored by equality comparison and not serialized. Default is None.
 ///
 /// Attributes:
 ///     frame_rotation_step (float or None): Node spacing of the frame-rotation table [s]
@@ -4817,6 +4898,7 @@ impl PyTidesConfiguration {
 ///     frame_rotation_interpolation (InterpolationMethod): Interpolation of the
 ///         frame-rotation table
 ///     ephemeris_interpolation (InterpolationMethod): Interpolation of the ephemeris table
+///     table (PrecomputeTable or None): Shared table, or None for a table per propagator
 ///
 /// Example:
 ///     ```python
@@ -4849,13 +4931,14 @@ pub struct PyPrecomputeConfig {
 #[pymethods]
 impl PyPrecomputeConfig {
     #[new]
-    #[pyo3(signature = (frame_rotation_step=Some(600.0), ephemeris_step=Some(60.0), cache_space_weather=true, frame_rotation_interpolation=PyInterpolationMethod::linear(), ephemeris_interpolation=PyInterpolationMethod::linear()))]
+    #[pyo3(signature = (frame_rotation_step=Some(600.0), ephemeris_step=Some(60.0), cache_space_weather=true, frame_rotation_interpolation=PyInterpolationMethod::linear(), ephemeris_interpolation=PyInterpolationMethod::linear(), table=None))]
     fn new(
         frame_rotation_step: Option<f64>,
         ephemeris_step: Option<f64>,
         cache_space_weather: bool,
         frame_rotation_interpolation: PyInterpolationMethod,
         ephemeris_interpolation: PyInterpolationMethod,
+        table: Option<PyPrecomputeTable>,
     ) -> Self {
         Self {
             config: propagators::PrecomputeConfig {
@@ -4864,6 +4947,7 @@ impl PyPrecomputeConfig {
                 cache_space_weather,
                 frame_rotation_interpolation: frame_rotation_interpolation.method,
                 ephemeris_interpolation: ephemeris_interpolation.method,
+                table: table.map(|t| t.table),
             },
         }
     }
@@ -4970,6 +5054,36 @@ impl PyPrecomputeConfig {
     #[setter]
     fn set_ephemeris_interpolation(&mut self, method: PyInterpolationMethod) {
         self.config.ephemeris_interpolation = method.method;
+    }
+
+    /// Get the shared precompute table.
+    ///
+    /// Returns:
+    ///     PrecomputeTable | None: Shared table referring to the same underlying
+    ///         nodes as the configuration, or None if each propagator builds its
+    ///         own table.
+    #[getter]
+    fn table(&self) -> Option<PyPrecomputeTable> {
+        self.config
+            .table
+            .clone()
+            .map(|table| PyPrecomputeTable { table })
+    }
+
+    /// Set the shared precompute table (None for a table per propagator).
+    #[setter]
+    fn set_table(&mut self, table: Option<PyPrecomputeTable>) {
+        self.config.table = table.map(|t| t.table);
+    }
+
+    fn __richcmp__(&self, other: &Self, op: pyo3::basic::CompareOp) -> PyResult<bool> {
+        match op {
+            pyo3::basic::CompareOp::Eq => Ok(self.config == other.config),
+            pyo3::basic::CompareOp::Ne => Ok(self.config != other.config),
+            _ => Err(exceptions::PyNotImplementedError::new_err(
+                "PrecomputeConfig supports only == and !=",
+            )),
+        }
     }
 
     fn __repr__(&self) -> String {
@@ -6638,7 +6752,7 @@ impl PyForceModelConfig {
                 mass: mass.map(|m| m.source.clone()),
                 frame_transform: frame_transform.map(|f| f.model.clone()).unwrap_or_default(),
                 tides: tides.map(|t| t.config.clone()),
-                precompute: precompute.map(|p| p.config),
+                precompute: precompute.map(|p| p.config.clone()),
             },
         }
     }
@@ -6993,13 +7107,14 @@ impl PyForceModelConfig {
     fn precompute(&self) -> Option<PyPrecomputeConfig> {
         self.config
             .precompute
+            .clone()
             .map(|p| PyPrecomputeConfig { config: p })
     }
 
     /// Set the precomputed-input configuration (None to disable).
     #[setter]
     fn set_precompute(&mut self, precompute: Option<&PyPrecomputeConfig>) {
-        self.config.precompute = precompute.map(|p| p.config);
+        self.config.precompute = precompute.map(|p| p.config.clone());
     }
 
     fn __repr__(&self) -> String {

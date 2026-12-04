@@ -1607,34 +1607,160 @@ impl Drop for Checkout<'_> {
     }
 }
 
-/// Shared tables of precomputed time-only force-model inputs.
+/// Table of precomputed force-model inputs that depend only on time, shared
+/// by the propagators that read it.
 ///
-/// Holds independent frame-rotation, ephemeris and space-weather stores on the
-/// absolute grid. Propagators read the table through a [`PrecomputeView`]
-/// built by [`PrecomputeTable::view`], which extends the stores a force model
-/// needs over a span. Clones share the same stores.
+/// Holds frame-rotation, ephemeris and space-weather nodes on an absolute time
+/// grid. Propagators built from a [`PrecomputeConfig`](crate::propagators::PrecomputeConfig)
+/// whose `table` holds clones of one table read and extend the same nodes: a
+/// propagator reuses the nodes the table holds for its span and computes the
+/// missing ones, and its results are bit-identical to those of a propagator
+/// with a table of its own. Each store holds one contiguous span of nodes, so
+/// a request far outside that span replaces it, and propagators extending the
+/// same store concurrently can compute the same nodes more than once.
+/// Frame-rotation nodes are held per time step and shared by every
+/// interpolation method; ephemeris nodes are held per query (body, center and
+/// ephemeris source), time step and whether derivatives are stored
+/// (`HermiteCubic`); space-weather values are held per UT1 day.
+/// Propagators with different force models can therefore share one table and
+/// reuse the nodes their models have in common.
+///
+/// Clones refer to the same table. The table can be shared across threads,
+/// for example by propagators run with
+/// [`par_propagate_to_d`](crate::propagators::par_propagate_to_d).
+///
+/// Node values come from the global EOP provider, the global space-weather
+/// provider and the loaded SPICE kernels at the time each node is computed.
+/// The table does not detect changes to them: call [`PrecomputeTable::clear`]
+/// after changing any of them.
+///
+/// # Examples
+///
+/// ```rust
+/// use brahe::constants::R_EARTH;
+/// use brahe::eop::{StaticEOPProvider, set_global_eop_provider};
+/// use brahe::propagators::{
+///     DNumericalOrbitPropagator, ForceModelConfig, PrecomputeConfig, PrecomputeTable,
+/// };
+/// use brahe::time::{Epoch, TimeSystem};
+/// use brahe::traits::DStatePropagator;
+/// use nalgebra::DVector;
+///
+/// set_global_eop_provider(StaticEOPProvider::from_zero());
+///
+/// let table = PrecomputeTable::new();
+/// let force_config = ForceModelConfig {
+///     precompute: Some(PrecomputeConfig {
+///         table: Some(table.clone()),
+///         ..PrecomputeConfig::default()
+///     }),
+///     ..ForceModelConfig::earth_gravity()
+/// };
+///
+/// let epoch = Epoch::from_datetime(2024, 1, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
+/// let target = epoch + 3600.0;
+/// let mut propagators: Vec<DNumericalOrbitPropagator> = [500e3, 600e3]
+///     .iter()
+///     .map(|altitude| {
+///         let state = DVector::from_vec(vec![R_EARTH + altitude, 0.0, 0.0, 0.0, 7500.0, 0.0]);
+///         DNumericalOrbitPropagator::builder(epoch, state, force_config.clone())
+///             .build()
+///             .unwrap()
+///     })
+///     .collect();
+///
+/// // The second propagator reads the frame-rotation nodes the first computed.
+/// for prop in &mut propagators {
+///     prop.propagate_to(target).unwrap();
+/// }
+/// assert_eq!(propagators[1].current_epoch(), target);
+/// ```
 #[derive(Clone, Default)]
-pub(crate) struct PrecomputeTable {
+pub struct PrecomputeTable {
     inner: Arc<Mutex<TableStores>>,
 }
 
 impl PrecomputeTable {
-    /// Create a table holding no stores.
+    /// Create a table holding no nodes.
     ///
     /// # Returns
-    /// - `PrecomputeTable`: Empty table
-    pub(crate) fn new() -> Self {
+    ///
+    /// `PrecomputeTable`: Empty table. Clones of it refer to the same table.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use brahe::propagators::{PrecomputeConfig, PrecomputeTable};
+    ///
+    /// let table = PrecomputeTable::new();
+    /// let config = PrecomputeConfig {
+    ///     table: Some(table.clone()),
+    ///     ..PrecomputeConfig::default()
+    /// };
+    /// assert!(config.table.is_some());
+    /// ```
+    pub fn new() -> Self {
         Self::default()
     }
 
-    /// Drop every store.
+    /// Drop every node the table holds.
     ///
-    /// Views built earlier keep their snapshots, which remain valid; the next
-    /// [`PrecomputeTable::view`] recreates and refills the stores it needs.
-    /// Stores a view took out to extend before the call are not returned to
-    /// the table.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn clear(&self) {
+    /// Propagators reading the table keep evaluating from the nodes they
+    /// already read, which remain valid. On their next propagation they
+    /// recompute and store the nodes they need, from the global EOP provider,
+    /// space-weather provider and SPICE kernels current at that time. Call this
+    /// after changing any of them. Nodes a propagator is computing during the
+    /// call are not stored in the table. Memory is released once no
+    /// propagator reads the dropped nodes.
+    ///
+    /// Clearing the table replaces only its nodes. A propagator that continues
+    /// from its current state also keeps integrator and tide-model state
+    /// computed from the previous providers; build new propagators to
+    /// propagate entirely from the new data.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use brahe::constants::R_EARTH;
+    /// use brahe::eop::{StaticEOPProvider, set_global_eop_provider};
+    /// use brahe::propagators::{
+    ///     DNumericalOrbitPropagator, ForceModelConfig, PrecomputeConfig, PrecomputeTable,
+    /// };
+    /// use brahe::time::{Epoch, TimeSystem};
+    /// use brahe::traits::DStatePropagator;
+    /// use nalgebra::DVector;
+    ///
+    /// set_global_eop_provider(StaticEOPProvider::from_zero());
+    ///
+    /// let table = PrecomputeTable::new();
+    /// let force_config = ForceModelConfig {
+    ///     precompute: Some(PrecomputeConfig {
+    ///         table: Some(table.clone()),
+    ///         ..PrecomputeConfig::default()
+    ///     }),
+    ///     ..ForceModelConfig::earth_gravity()
+    /// };
+    /// let epoch = Epoch::from_datetime(2024, 1, 1, 0, 0, 0.0, 0.0, TimeSystem::UTC);
+    /// let state = DVector::from_vec(vec![R_EARTH + 500e3, 0.0, 0.0, 0.0, 7600.0, 0.0]);
+    /// let mut prop = DNumericalOrbitPropagator::builder(epoch, state, force_config.clone())
+    ///     .build()
+    ///     .unwrap();
+    /// prop.propagate_to(epoch + 3600.0).unwrap();
+    ///
+    /// // New EOP data: drop the nodes computed from the previous provider and
+    /// // continue from a new propagator built on the same table.
+    /// set_global_eop_provider(StaticEOPProvider::from_values((1e-6, 2e-6, 0.1, 0.0, 0.0, 0.0)));
+    /// table.clear();
+    /// let mut prop = DNumericalOrbitPropagator::builder(
+    ///     prop.current_epoch(),
+    ///     prop.current_state(),
+    ///     force_config,
+    /// )
+    /// .build()
+    /// .unwrap();
+    /// prop.propagate_to(epoch + 7200.0).unwrap();
+    /// ```
+    pub fn clear(&self) {
         let mut stores = self.stores();
         let generation = stores.generation + 1;
         *stores = TableStores {
@@ -1650,7 +1776,6 @@ impl PrecomputeTable {
     ///
     /// # Returns
     /// - `bool`: `true` when `other` is a clone of this table
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn ptr_eq(&self, other: &PrecomputeTable) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
@@ -1773,13 +1898,9 @@ impl PrecomputeView {
     ///
     /// # Returns
     /// - `bool`: `true` when no store needs extending to cover the span
+    #[cfg(test)]
     pub(crate) fn covers_span(&self, start: Epoch, end: Epoch) -> bool {
-        self.rotation
-            .as_ref()
-            .is_none_or(|(store, interp)| store.holds(interp.span(store.step(), start, end)))
-            && self.ephemeris.iter().all(|store| {
-                store.holds(self.ephemeris_interpolator.span(store.step(), start, end))
-            })
+        self.covers_nodes(start, end)
             && self.space_weather.as_ref().is_none_or(|store| {
                 let (first, last) = SpaceWeatherStore::day_range(start, end);
                 store.holds(first, last)
@@ -1795,7 +1916,22 @@ impl PrecomputeView {
     /// - `bool`: `true` when each store holds the nodes its interpolation method reads for
     ///   queries in the grid interval containing `epoch`
     pub(crate) fn covers(&self, epoch: Epoch) -> bool {
-        self.covers_span(epoch, epoch)
+        self.covers_nodes(epoch, epoch)
+            && self.space_weather.as_ref().is_none_or(|store| {
+                let (first, last) = SpaceWeatherStore::day_range_at(epoch);
+                store.holds(first, last)
+            })
+    }
+
+    /// Whether the frame-rotation and ephemeris stores hold the nodes their
+    /// interpolation methods read for queries in the span between two epochs.
+    fn covers_nodes(&self, start: Epoch, end: Epoch) -> bool {
+        self.rotation
+            .as_ref()
+            .is_none_or(|(store, interp)| store.holds(interp.span(store.step(), start, end)))
+            && self.ephemeris.iter().all(|store| {
+                store.holds(self.ephemeris_interpolator.span(store.step(), start, end))
+            })
     }
 
     /// GCRF to ITRF rotation from the frame-rotation store.
@@ -1918,7 +2054,9 @@ impl SpaceWeatherStore {
     /// - `bool`: `true` when `cfg.precompute` sets `cache_space_weather` and drag uses
     ///   NRLMSISE-00
     pub(crate) fn applies(cfg: &ForceModelConfig) -> bool {
-        cfg.precompute.is_some_and(|p| p.cache_space_weather)
+        cfg.precompute
+            .as_ref()
+            .is_some_and(|p| p.cache_space_weather)
             && cfg
                 .drag
                 .as_ref()
@@ -1937,12 +2075,29 @@ impl SpaceWeatherStore {
     /// # Returns
     /// - `(i64, i64)`: First and last UT1 day (MJD floor), inclusive
     pub(crate) fn day_range(start: Epoch, end: Epoch) -> (i64, i64) {
-        let a = start.mjd_as_time_system(TimeSystem::UT1);
-        let b = end.mjd_as_time_system(TimeSystem::UT1);
-        (
-            a.min(b).floor() as i64 - SPACE_WEATHER_HISTORY_DAYS,
-            a.max(b).floor() as i64,
-        )
+        let a = Self::ut1_day(start);
+        let b = Self::ut1_day(end);
+        (a.min(b) - SPACE_WEATHER_HISTORY_DAYS, a.max(b))
+    }
+
+    /// UT1 days NRLMSISE-00 reads for evaluations at an epoch.
+    ///
+    /// Equal to [`SpaceWeatherStore::day_range`] with both ends at `epoch`,
+    /// with one UT1 conversion.
+    ///
+    /// # Arguments
+    /// - `epoch`: Epoch of the evaluation
+    ///
+    /// # Returns
+    /// - `(i64, i64)`: First and last UT1 day (MJD floor), inclusive
+    pub(crate) fn day_range_at(epoch: Epoch) -> (i64, i64) {
+        let day = Self::ut1_day(epoch);
+        (day - SPACE_WEATHER_HISTORY_DAYS, day)
+    }
+
+    /// UT1 day (MJD floor) containing an epoch.
+    fn ut1_day(epoch: Epoch) -> i64 {
+        epoch.mjd_as_time_system(TimeSystem::UT1).floor() as i64
     }
 
     /// Whether every day in a range is stored.
@@ -1955,6 +2110,13 @@ impl SpaceWeatherStore {
     /// - `bool`: `true` when no day in `first..=last` is missing
     pub(crate) fn holds(&self, first: i64, last: i64) -> bool {
         (first..=last).all(|day| self.days.contains_key(&day))
+    }
+
+    /// Number of days read from the global provider into this store and the
+    /// stores it was copied from.
+    #[cfg(test)]
+    pub(crate) fn days_filled(&self) -> usize {
+        self.days_filled
     }
 
     /// Read the global provider for every day in a range not yet stored.
@@ -2854,6 +3016,36 @@ mod tests {
 
     #[test]
     #[parallel]
+    fn test_PrecomputeTable_debug_reports_store_counts() {
+        setup_global_test_eop();
+        let table = PrecomputeTable::new();
+        assert_eq!(
+            format!("{table:?}"),
+            "PrecomputeTable { rotation_stores: 0, ephemeris_stores: 0, space_weather: false }"
+        );
+
+        let needs = PrecomputeNeeds {
+            rotation: Some((600.0, InterpolationMethod::Linear)),
+            ephemeris: None,
+            space_weather: false,
+        };
+        let t0 = grid_anchor() + 600.0 * 40000.0 + 300.0;
+        table.view(&needs, t0, t0 + 3600.0).unwrap();
+        let clone = table.clone();
+        assert_eq!(
+            format!("{clone:?}"),
+            "PrecomputeTable { rotation_stores: 1, ephemeris_stores: 0, space_weather: false }"
+        );
+
+        table.clear();
+        assert_eq!(
+            format!("{clone:?}"),
+            "PrecomputeTable { rotation_stores: 0, ephemeris_stores: 0, space_weather: false }"
+        );
+    }
+
+    #[test]
+    #[parallel]
     fn test_PrecomputeTable_view_covered_span_computes_nothing() {
         setup_global_test_eop();
         let cfg = ForceModelConfig {
@@ -3691,6 +3883,18 @@ mod tests {
         let e = Epoch::from_mjd(60384.25, TimeSystem::UT1);
         assert_eq!(SpaceWeatherStore::day_range(e, e + 86400.0), (60381, 60385));
         assert_eq!(SpaceWeatherStore::day_range(e + 86400.0, e), (60381, 60385));
+    }
+
+    #[test]
+    #[parallel]
+    fn test_SpaceWeatherStore_day_range_at_matches_day_range() {
+        setup_global_test_eop();
+        for epoch in space_weather_bin_epochs(60384.0) {
+            assert_eq!(
+                SpaceWeatherStore::day_range_at(epoch),
+                SpaceWeatherStore::day_range(epoch, epoch)
+            );
+        }
     }
 
     #[test]

@@ -3,12 +3,10 @@
  */
 
 use std::any::Any;
-use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use crate::propagators::DNumericalOrbitPropagator;
-use crate::propagators::dnumerical_orbit_propagator::PrecomputeHandle;
 use crate::propagators::precomputed_inputs::{PrecomputeNeeds, PrecomputeTable};
 use crate::propagators::traits::{DStatePropagator, SStatePropagator};
 use crate::time::Epoch;
@@ -89,16 +87,12 @@ pub fn par_propagate_to_s<P: SStatePropagator + Send>(
 /// that implement `DStatePropagator` (dynamic state vectors) instead of
 /// `SStatePropagator` (static 6D vectors).
 ///
-/// Before propagating, [`DNumericalOrbitPropagator`] members whose
-/// [`PrecomputeConfig`](crate::propagators::PrecomputeConfig) settings produce
-/// tables holding the same values are grouped, and each group shares one set of
-/// precomputed tables covering its members' spans, so the group evaluates each
-/// table node once. Tables are built over the requested span of every
-/// propagator not already terminated when the call starts, before any
-/// propagator processes events, so a propagator that an event stops at or
-/// after its start epoch still contributes its span, and an EOP or SPICE
-/// coverage error for that span can be returned where serial `propagate_to`
-/// would not reach it. Other propagator types build no shared tables.
+/// [`DNumericalOrbitPropagator`] members without a
+/// [`PrecomputeConfig`](crate::propagators::PrecomputeConfig) `table` share one
+/// common [`PrecomputeTable`], and members with a table are grouped by that
+/// table. Each table is extended once over the spans of its members before any
+/// of them propagates, so an EOP or SPICE coverage error can be returned for a
+/// span an event would have cut short.
 ///
 /// This is useful for:
 /// - Numerical orbit propagators with STM/sensitivity matrices
@@ -185,24 +179,24 @@ struct PrecomputeGroup {
     /// Each distinct set of inputs the members need, with the union of the
     /// spans of the members needing it.
     needs: Vec<(PrecomputeNeeds, Epoch, Epoch)>,
-    /// Each member with its own span.
-    members: Vec<(Arc<PrecomputeHandle>, Epoch, Epoch)>,
 }
 
 /// Share precomputed-input tables across propagators about to be propagated
 /// together.
 ///
 /// Propagators without precomputed inputs, and those already terminated, are
-/// left unchanged. Every other propagator switches to the table of the first
-/// such propagator and keeps it afterwards. Propagators are then grouped by
-/// table. For each group, the table is extended once for each
+/// left unchanged. Every other propagator reading a table created for it
+/// switches to the table of the first such propagator and keeps it afterwards;
+/// a propagator reading a user-passed table keeps that table. Propagators are
+/// then grouped by table. For each group, the table is extended once for each
 /// distinct set of inputs its members need, over the union of the spans (from
 /// the current epoch to `target_epoch`) of the members needing those inputs,
-/// computing missing nodes in parallel on the brahe thread pool. Every member
-/// then refreshes its view over its own span, so propagating it reads the
-/// shared stores without extending them. Members with different force models
-/// share the stores their models have in common, and no store is extended over
-/// a span only a member with another force model propagates through.
+/// computing missing nodes in parallel on the brahe thread pool, so
+/// propagating a member does not extend the shared stores. Members without a
+/// user table have already adopted the common table when an error is returned.
+/// Members with different force models share the stores their models have in
+/// common, and no store is extended over a span only a member with another
+/// force model propagates through.
 ///
 /// No events are processed here, so a propagator that an event stops at or
 /// after its current epoch still contributes its span, and an EOP or SPICE
@@ -216,7 +210,7 @@ struct PrecomputeGroup {
 ///
 /// # Returns
 ///
-/// `Ok(())` once every member's view covers its group's span, or the first
+/// `Ok(())` once every group's table covers its members' spans, or the first
 /// error raised while evaluating a table node.
 pub(crate) fn share_precomputed_inputs<'a>(
     propagators: impl IntoIterator<Item = &'a mut DNumericalOrbitPropagator>,
@@ -231,9 +225,11 @@ pub(crate) fn share_precomputed_inputs<'a>(
         let Some(handle) = prop.precompute_handle() else {
             continue;
         };
-        match &adopted {
-            Some(table) => handle.set_table(table.clone()),
-            None => adopted = Some(handle.table()),
+        if !handle.shared() {
+            match &adopted {
+                Some(table) => handle.set_table(table.clone()),
+                None => adopted = Some(handle.table()),
+            }
         }
         let table = handle.table();
         let epoch = prop.current_epoch();
@@ -248,7 +244,6 @@ pub(crate) fn share_precomputed_inputs<'a>(
                 groups.push(PrecomputeGroup {
                     table,
                     needs: Vec::new(),
-                    members: Vec::new(),
                 });
                 groups.last_mut().expect("group was just pushed")
             }
@@ -268,16 +263,10 @@ pub(crate) fn share_precomputed_inputs<'a>(
             }
             None => group.needs.push((handle.needs().clone(), start, end)),
         }
-        group.members.push((Arc::clone(handle), start, end));
     }
     for group in &groups {
         for (needs, start, end) in &group.needs {
             group.table.view(needs, *start, *end)?;
-        }
-    }
-    for group in groups {
-        for (handle, start, end) in group.members {
-            handle.refresh(start, end)?;
         }
     }
     Ok(())
@@ -302,6 +291,7 @@ mod tests {
     use crate::{R_EARTH, state_koe_to_eci};
     use nalgebra as na;
     use serial_test::{parallel, serial};
+    use std::sync::Arc;
 
     #[test]
     #[parallel]
@@ -906,12 +896,14 @@ mod tests {
         })
     }
 
-    /// Current precomputed-input view of a propagator with precomputed inputs.
+    /// Stores the table of a propagator with precomputed inputs holds for its
+    /// force model.
     fn view(prop: &DNumericalOrbitPropagator) -> Arc<PrecomputeView> {
-        prop.precompute_handle().unwrap().view()
+        let handle = prop.precompute_handle().unwrap();
+        Arc::new(handle.table().snapshot(handle.needs()))
     }
 
-    /// Frame-rotation store of a propagator's current precomputed-input view.
+    /// Frame-rotation store the table of a propagator holds for its force model.
     fn rotation_store(prop: &DNumericalOrbitPropagator) -> Arc<RotationStore> {
         Arc::clone(view(prop).rotation_store().unwrap())
     }
@@ -1058,6 +1050,54 @@ mod tests {
             assert_eq!(prop.current_epoch(), t0 + 43200.0);
             assert!(Arc::ptr_eq(&rotation_store(prop), &shared));
         }
+    }
+
+    #[test]
+    #[parallel]
+    fn test_par_propagate_to_d_user_table_shared_outside_call() {
+        setup_global_test_eop();
+        let t0 = precompute_epoch();
+        let target = t0 + 3600.0;
+        let table = PrecomputeTable::new();
+        let on_table = Some(PrecomputeConfig {
+            table: Some(table.clone()),
+            ..rotation_step(600.0).unwrap()
+        });
+        let outside = precompute_prop(t0, on_table.clone());
+        let mut props = [
+            precompute_prop(t0, rotation_step(600.0)),
+            precompute_prop(t0, on_table),
+        ];
+        let private = props[0].precompute_handle().unwrap().table();
+
+        par_propagate_to_d(&mut props, target).unwrap();
+
+        let member = props[1].precompute_handle().unwrap();
+        assert!(member.shared());
+        assert!(member.table().ptr_eq(&table));
+        assert!(!member.table().ptr_eq(&private));
+        assert!(
+            props[0]
+                .precompute_handle()
+                .unwrap()
+                .table()
+                .ptr_eq(&private)
+        );
+
+        let outside_table = outside.precompute_handle().unwrap().table();
+        assert!(outside_table.ptr_eq(&table));
+        assert_eq!(outside_table.store_counts(), (1, 0, false));
+        let needs = outside.precompute_handle().unwrap().needs().clone();
+        let stores = outside_table.snapshot(&needs);
+        assert!(stores.covers_span(t0, target));
+        assert!(Arc::ptr_eq(
+            stores.rotation_store().unwrap(),
+            &rotation_store(&props[1])
+        ));
+        assert!(!Arc::ptr_eq(
+            stores.rotation_store().unwrap(),
+            &rotation_store(&props[0])
+        ));
     }
 
     #[test]

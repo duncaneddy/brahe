@@ -6,7 +6,7 @@
 
 ## Changelog
 
-**Fill in at least one section below.** At release time, these entries are aggregated across all merged PRs to produce `CHANGELOG.md` and the GitHub Release notes; each is attributed to its author and PR. Sections follow the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) convention; see the [versioning policy](https://docs.brahe.space/latest/about/versioning.html) for how deprecations and removals flow across releases.
+**Fill in at least one section below, or apply the `no-changelog` label if this PR has no user-facing change (internal plumbing, CI, or tooling).** At release time, these entries are aggregated across all merged PRs to produce `CHANGELOG.md` and the GitHub Release notes; each is attributed to its author and PR. Sections follow the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) convention; see the [versioning policy](https://docs.brahe.space/latest/about/versioning.html) for how deprecations and removals flow across releases.
 
 ### Added
 - <!-- One sentence per new user-facing feature, naming the public API. In a PR stack, only the PR that completes the feature adds this. -->

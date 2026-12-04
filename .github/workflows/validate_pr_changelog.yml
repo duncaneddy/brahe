@@ -2,7 +2,7 @@ name: Validate PR Changelog
 
 on:
   pull_request_target:
-    types: [opened, synchronize, edited, reopened, ready_for_review]
+    types: [opened, synchronize, edited, reopened, ready_for_review, labeled, unlabeled]
 
 permissions:
   pull-requests: write
@@ -28,6 +28,7 @@ jobs:
           script: |
             const prBody = context.payload.pull_request.body || '';
             const prNumber = context.payload.pull_request.number;
+            const prLabels = (context.payload.pull_request.labels || []).map(label => label.name);
 
             // Define changelog sections to check (Keep a Changelog order)
             const sections = ['Added', 'Changed', 'Deprecated', 'Removed', 'Fixed'];
@@ -57,7 +58,11 @@ jobs:
               }
             }
 
-            if (!hasValidEntry) {
+            // PRs with no user-facing change (internal plumbing, CI, tooling) opt out
+            // with the `no-changelog` label; the release-notes script skips them too.
+            const optedOut = prLabels.includes('no-changelog');
+
+            if (!hasValidEntry && !optedOut) {
               const comment = `## ⚠️ Changelog Entry Required
 
             This pull request does not have any changelog entries. Please add at least one entry under the appropriate section(s) in the PR description:
@@ -71,9 +76,10 @@ jobs:
             ### Example:
             \`\`\`markdown
             ### Fixed
-            - Fixed memory leak in trajectory interpolation
-            - Corrected EOP data loading for edge cases
+            - Fix \`Epoch.from_gps_nanoseconds\` dropping the sub-second part of inputs below one second.
             \`\`\`
+
+            If this pull request has no user-facing change (internal plumbing, CI, or tooling), apply the \`no-changelog\` label instead.
 
             These entries will be aggregated into the CHANGELOG and GitHub Release notes at release time, attributed to you and this PR.`;
 
@@ -110,7 +116,11 @@ jobs:
               core.setFailed('No changelog entries found in PR description');
             } else {
               console.log(`✅ Changelog validation passed`);
-              console.log(`Found entries: ${foundEntries.join(', ')}`);
+              if (hasValidEntry) {
+                console.log(`Found entries: ${foundEntries.join(', ')}`);
+              } else {
+                console.log('No changelog entries; skipped by the no-changelog label');
+              }
 
               // Optionally delete the warning comment if it exists
               const { data: comments } = await github.rest.issues.listComments({

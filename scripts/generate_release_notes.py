@@ -10,7 +10,8 @@ release tag and writes:
     `<!-- release notes start -->` marker.
   - <release-notes>: the same block, suitable for use as a GitHub Release body.
 
-Bot PRs and PRs labeled `automated`, `data-update`, or `dependencies` are skipped.
+Bot PRs and PRs labeled `automated`, `data-update`, `dependencies`, or `no-changelog`
+are skipped.
 """
 
 from __future__ import annotations
@@ -25,7 +26,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 SECTIONS: tuple[str, ...] = ("Added", "Changed", "Deprecated", "Removed", "Fixed")
-SKIP_LABELS: frozenset[str] = frozenset({"automated", "data-update", "dependencies"})
+SKIP_LABELS: frozenset[str] = frozenset(
+    {"automated", "data-update", "dependencies", "no-changelog"}
+)
 MARKER = "<!-- release notes start -->"
 
 

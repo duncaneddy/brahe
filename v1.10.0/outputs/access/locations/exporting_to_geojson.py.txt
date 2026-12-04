@@ -1,0 +1,4 @@
+Exported GeoJSON:
+{'geometry': {'coordinates': [-122.4194, 37.7749, 0.0], 'type': 'Point'}, 'properties': {'id': 1, 'name': 'San Francisco', 'uuid': '01a2426f-6443-747d-85ed-80d6da5e7a62'}, 'type': 'Feature'}
+
+Reloaded: San Francisco (ID: 1)

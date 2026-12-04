@@ -1,0 +1,6 @@
+Shared vs private table, Sun only: 0.0e+00 m
+Shared vs private table, Sun only: 0.0e+00 m
+Shared vs private table, Sun only: 0.0e+00 m
+Shared vs private table, Sun and Moon: 0.0e+00 m
+Propagated 3 propagators with an adopted table
+After clear(): 0.0e+00 m

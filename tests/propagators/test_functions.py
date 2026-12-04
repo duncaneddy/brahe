@@ -571,6 +571,79 @@ def test_par_propagate_to_short_cadence_matches_serial():
         assert np.array_equal(par.current_state(), ser.current_state())
 
 
+def _third_body_propagator(epoch, bodies):
+    oe = np.array([R_EARTH + 500e3, 0.001, 97.8, 15.0, 30.0, 45.0])
+    state = state_koe_to_eci(oe, AngleFormat.DEGREES)
+    force_config = ForceModelConfig.earth_gravity()
+    force_config.third_body = bodies
+    force_config.precompute = PrecomputeConfig()
+    config = NumericalPropagationConfig(
+        IntegrationMethod.RK4,
+        IntegratorConfig.fixed_step(30.0),
+        VariationalConfig(),
+    )
+    return NumericalOrbitPropagator(epoch, state, config, force_config, None)
+
+
+def test_par_propagate_to_precompute_distinct_models_matches_serial(naif_cache_setup):
+    """Sun-only and Sun+Moon propagators sharing tables in parallel match
+    serial propagation exactly"""
+    t0 = Epoch.from_datetime(2024, 1, 1, 12, 0, 0.0, 0.0, TimeSystem.UTC)
+    target = t0 + 7200.0
+    members = [
+        (0.0, [ThirdBody.SUN]),
+        (600.0, [ThirdBody.SUN, ThirdBody.MOON]),
+        (1200.0, [ThirdBody.SUN]),
+        (1800.0, [ThirdBody.SUN, ThirdBody.MOON]),
+    ]
+    parallel_props = [_third_body_propagator(t0 + dt, b) for dt, b in members]
+    serial_props = [_third_body_propagator(t0 + dt, b) for dt, b in members]
+
+    par_propagate_to(parallel_props, target)
+    for prop in serial_props:
+        prop.propagate_to(target)
+
+    for par, ser in zip(parallel_props, serial_props):
+        assert par.current_epoch() == target
+        assert ser.current_epoch() == target
+        assert np.array_equal(par.current_state(), ser.current_state())
+
+
+def test_par_propagate_to_precompute_spans_per_needs(naif_cache_setup):
+    """A Sun member inside de440s coverage and a rotation-only member whose
+    span reaches past it (de440s ends on 2150-01-22) share one table, and the
+    Sun store covers only the Sun member's span"""
+    target = Epoch.from_datetime(2150, 1, 21, 0, 0, 0.0, 0.0, TimeSystem.UTC)
+
+    oe = np.array([R_EARTH + 500e3, 0.001, 97.8, 15.0, 30.0, 45.0])
+    state = state_koe_to_eci(oe, AngleFormat.DEGREES)
+    force_config = ForceModelConfig.earth_gravity()
+    force_config.third_body = [ThirdBody.SUN]
+    force_config.precompute = PrecomputeConfig(frame_rotation_step=None)
+    config = NumericalPropagationConfig(
+        IntegrationMethod.RK4,
+        IntegratorConfig.fixed_step(30.0),
+        VariationalConfig(),
+    )
+
+    def build():
+        sun = NumericalOrbitPropagator(
+            target - 3600.0, state, config, force_config, None
+        )
+        return [sun, _precompute_propagator(target + 3.0 * 86400.0)]
+
+    parallel_props = build()
+    serial_props = build()
+
+    par_propagate_to(parallel_props, target)
+    for prop in serial_props:
+        prop.propagate_to(target)
+
+    for par, ser in zip(parallel_props, serial_props):
+        assert par.current_epoch() == target
+        assert np.array_equal(par.current_state(), ser.current_state())
+
+
 def test_par_propagate_to_precompute_table_error_propagates(naif_cache_setup):
     """A shared table that cannot be built raises before any propagator
     advances (de440s ends on 2150-01-22)"""

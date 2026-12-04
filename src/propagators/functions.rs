@@ -8,7 +8,8 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use crate::propagators::DNumericalOrbitPropagator;
-use crate::propagators::precomputed_inputs::{PrecomputeKey, PrecomputedInputs};
+use crate::propagators::dnumerical_orbit_propagator::PrecomputeHandle;
+use crate::propagators::precomputed_inputs::{PrecomputeNeeds, PrecomputeTable};
 use crate::propagators::traits::{DStatePropagator, SStatePropagator};
 use crate::time::Epoch;
 use crate::utils::BraheError;
@@ -177,32 +178,36 @@ pub fn par_propagate_to_d<'a, P: DStatePropagator + Send + 'static>(
     })
 }
 
-/// Propagators sharing one precompute key, the span their bundle covers, and
-/// the bundles they hold.
-struct PrecomputeGroup<'a> {
-    key: PrecomputeKey,
-    start: Epoch,
-    end: Epoch,
-    members: Vec<&'a mut DNumericalOrbitPropagator>,
-    bundles: Vec<Arc<PrecomputedInputs>>,
+/// Propagators reading one precomputed-input table, the distinct inputs their
+/// force models need, and the span the table must cover.
+struct PrecomputeGroup {
+    table: PrecomputeTable,
+    /// Each distinct set of inputs the members need, with the union of the
+    /// spans of the members needing it.
+    needs: Vec<(PrecomputeNeeds, Epoch, Epoch)>,
+    /// Each member with its own span.
+    members: Vec<(Arc<PrecomputeHandle>, Epoch, Epoch)>,
 }
 
-/// Build one precomputed-input bundle per group of compatible propagators and attach it.
+/// Share precomputed-input tables across propagators about to be propagated
+/// together.
 ///
-/// Propagators are grouped by equal
-/// [`DNumericalOrbitPropagator::precompute_key`]; propagators without a key,
-/// including those already terminated, are left unchanged. No events are
-/// processed here, so a propagator that an event stops at or after its current
-/// epoch still contributes its span, and an EOP or SPICE coverage error for that
-/// span can be returned where serial `propagate_to` would not reach it. Each
-/// group's bundle covers the span from the earliest to the latest of the
-/// members' current epochs and `target_epoch`. A member bundle that already
-/// covers the span is shared as is; otherwise the first member's bundle is
-/// copied and extended, so nodes the members already hold are not recomputed.
-/// Missing table nodes are computed in parallel on the brahe thread pool before
-/// the bundle is attached to every member with
-/// [`DNumericalOrbitPropagator::attach_precomputed`]. Propagating a member
-/// within that span then reads the shared bundle without copying it.
+/// Propagators without precomputed inputs, and those already terminated, are
+/// left unchanged. Every other propagator switches to the table of the first
+/// such propagator and keeps it afterwards. Propagators are then grouped by
+/// table. For each group, the table is extended once for each
+/// distinct set of inputs its members need, over the union of the spans (from
+/// the current epoch to `target_epoch`) of the members needing those inputs,
+/// computing missing nodes in parallel on the brahe thread pool. Every member
+/// then refreshes its view over its own span, so propagating it reads the
+/// shared stores without extending them. Members with different force models
+/// share the stores their models have in common, and no store is extended over
+/// a span only a member with another force model propagates through.
+///
+/// No events are processed here, so a propagator that an event stops at or
+/// after its current epoch still contributes its span, and an EOP or SPICE
+/// coverage error for that span can be returned where serial `propagate_to`
+/// would not reach it.
 ///
 /// # Arguments
 ///
@@ -211,58 +216,68 @@ struct PrecomputeGroup<'a> {
 ///
 /// # Returns
 ///
-/// `Ok(())` once every group has its bundle, or the first error raised while
-/// evaluating a table node or attaching a bundle.
+/// `Ok(())` once every member's view covers its group's span, or the first
+/// error raised while evaluating a table node.
 pub(crate) fn share_precomputed_inputs<'a>(
     propagators: impl IntoIterator<Item = &'a mut DNumericalOrbitPropagator>,
     target_epoch: Epoch,
 ) -> Result<(), BraheError> {
-    let mut groups: Vec<PrecomputeGroup<'a>> = Vec::new();
+    let mut adopted: Option<PrecomputeTable> = None;
+    let mut groups: Vec<PrecomputeGroup> = Vec::new();
     for prop in propagators {
-        let Some(key) = prop.precompute_key() else {
+        if prop.is_terminated() {
+            continue;
+        }
+        let Some(handle) = prop.precompute_handle() else {
             continue;
         };
-        let bundle = prop.precomputed_inputs();
+        match &adopted {
+            Some(table) => handle.set_table(table.clone()),
+            None => adopted = Some(handle.table()),
+        }
+        let table = handle.table();
         let epoch = prop.current_epoch();
         let (start, end) = if epoch < target_epoch {
             (epoch, target_epoch)
         } else {
             (target_epoch, epoch)
         };
-        match groups.iter_mut().find(|group| group.key == key) {
-            Some(group) => {
-                if start < group.start {
-                    group.start = start;
-                }
-                if end > group.end {
-                    group.end = end;
-                }
-                group.members.push(prop);
-                group.bundles.extend(bundle);
+        let group = match groups.iter().position(|group| group.table.ptr_eq(&table)) {
+            Some(i) => &mut groups[i],
+            None => {
+                groups.push(PrecomputeGroup {
+                    table,
+                    needs: Vec::new(),
+                    members: Vec::new(),
+                });
+                groups.last_mut().expect("group was just pushed")
             }
-            None => groups.push(PrecomputeGroup {
-                key,
-                start,
-                end,
-                members: vec![prop],
-                bundles: bundle.into_iter().collect(),
-            }),
+        };
+        match group
+            .needs
+            .iter_mut()
+            .find(|(needs, _, _)| needs == handle.needs())
+        {
+            Some((_, needs_start, needs_end)) => {
+                if start < *needs_start {
+                    *needs_start = start;
+                }
+                if end > *needs_end {
+                    *needs_end = end;
+                }
+            }
+            None => group.needs.push((handle.needs().clone(), start, end)),
+        }
+        group.members.push((Arc::clone(handle), start, end));
+    }
+    for group in &groups {
+        for (needs, start, end) in &group.needs {
+            group.table.view(needs, *start, *end)?;
         }
     }
     for group in groups {
-        let (start, end) = (group.start, group.end);
-        let seed = group
-            .bundles
-            .iter()
-            .find(|bundle| bundle.covers_span(start, end))
-            .or(group.bundles.first());
-        let mut inputs =
-            seed.map_or_else(|| Arc::new(PrecomputedInputs::new(&group.key)), Arc::clone);
-        if !inputs.covers_span(start, end) {
-            Arc::make_mut(&mut inputs).ensure(start, end)?;
-        }
-        for prop in group.members {
-            prop.attach_precomputed(Arc::clone(&inputs))?;
+        for (handle, start, end) in group.members {
+            handle.refresh(start, end)?;
         }
     }
     Ok(())
@@ -275,12 +290,15 @@ mod tests {
     use crate::constants::AngleFormat;
     use crate::events::DTimeEvent;
     use crate::integrators::IntegratorConfig;
+    use crate::math::interpolation::InterpolationMethod;
+    use crate::propagators::force_model_config::ThirdBody;
+    use crate::propagators::precomputed_inputs::{ChannelRole, PrecomputeView, RotationStore};
     use crate::propagators::{IntegratorMethod, PrecomputeConfig};
     use crate::propagators::{KeplerianPropagator, SGPPropagator};
     use crate::time::Epoch;
     use crate::time::TimeSystem;
     use crate::traits::SStatePropagator;
-    use crate::utils::testing::setup_global_test_eop;
+    use crate::utils::testing::{setup_global_test_eop, setup_global_test_spice};
     use crate::{R_EARTH, state_koe_to_eci};
     use nalgebra as na;
     use serial_test::{parallel, serial};
@@ -888,76 +906,137 @@ mod tests {
         })
     }
 
-    #[test]
-    #[parallel]
-    fn test_share_precomputed_inputs_same_key_shares_arc() {
-        setup_global_test_eop();
-        let t0 = precompute_epoch();
-        let mut props: Vec<_> = (0..3)
-            .map(|_| precompute_prop(t0, rotation_step(600.0)))
-            .collect();
+    /// Current precomputed-input view of a propagator with precomputed inputs.
+    fn view(prop: &DNumericalOrbitPropagator) -> Arc<PrecomputeView> {
+        prop.precompute_handle().unwrap().view()
+    }
 
-        share_precomputed_inputs(props.iter_mut(), t0 + 3600.0).unwrap();
+    /// Frame-rotation store of a propagator's current precomputed-input view.
+    fn rotation_store(prop: &DNumericalOrbitPropagator) -> Arc<RotationStore> {
+        Arc::clone(view(prop).rotation_store().unwrap())
+    }
 
-        let shared = props[0].precomputed_inputs().unwrap();
-        assert!(shared.covers_span(t0, t0 + 3600.0));
-        for prop in &props[1..] {
-            assert!(Arc::ptr_eq(&prop.precomputed_inputs().unwrap(), &shared));
-        }
+    /// Propagator with the default precomputed inputs and DE440s third bodies.
+    fn third_body_prop(epoch: Epoch, bodies: &[ThirdBody]) -> DNumericalOrbitPropagator {
+        let oe = na::Vector6::new(R_EARTH + 500e3, 0.001, 97.8, 15.0, 30.0, 45.0);
+        let state = state_koe_to_eci(oe, AngleFormat::Degrees);
+        DNumericalOrbitPropagator::new(
+            epoch,
+            DVector::from_column_slice(state.as_slice()),
+            precompute_rk4_30s(),
+            ForceModelConfig {
+                third_body: Some(bodies.iter().map(|body| body.clone().into()).collect()),
+                precompute: Some(PrecomputeConfig::default()),
+                ..ForceModelConfig::earth_gravity()
+            },
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Assert two propagators are at the same epoch with bitwise-equal states.
+    fn assert_states_bitwise_equal(a: &DNumericalOrbitPropagator, b: &DNumericalOrbitPropagator) {
+        assert_eq!(a.current_epoch(), b.current_epoch());
+        let a_bits: Vec<u64> = a.current_state().iter().map(|x| x.to_bits()).collect();
+        let b_bits: Vec<u64> = b.current_state().iter().map(|x| x.to_bits()).collect();
+        assert_eq!(a_bits, b_bits);
     }
 
     #[test]
     #[parallel]
-    fn test_share_precomputed_inputs_distinct_keys() {
+    fn test_share_precomputed_inputs_shares_one_table() {
         setup_global_test_eop();
         let t0 = precompute_epoch();
+        let lagrange = Some(PrecomputeConfig {
+            frame_rotation_step: Some(600.0),
+            frame_rotation_interpolation: InterpolationMethod::Lagrange { degree: 3 },
+            ..PrecomputeConfig::default()
+        });
         let mut props = [
             precompute_prop(t0, rotation_step(600.0)),
-            precompute_prop(t0, rotation_step(300.0)),
+            precompute_prop(t0, lagrange),
             precompute_prop(t0, rotation_step(600.0)),
-            precompute_prop(t0, rotation_step(300.0)),
-            precompute_prop(t0, None),
         ];
 
         share_precomputed_inputs(props.iter_mut(), t0 + 3600.0).unwrap();
 
-        let coarse = props[0].precomputed_inputs().unwrap();
-        let fine = props[1].precomputed_inputs().unwrap();
-        assert!(!Arc::ptr_eq(&coarse, &fine));
-        assert!(Arc::ptr_eq(
-            &props[2].precomputed_inputs().unwrap(),
-            &coarse
-        ));
-        assert!(Arc::ptr_eq(&props[3].precomputed_inputs().unwrap(), &fine));
-        assert!(coarse.covers_span(t0, t0 + 3600.0));
-        assert!(fine.covers_span(t0, t0 + 3600.0));
-        assert!(props[4].precomputed_inputs().is_none());
+        let table = props[0].precompute_handle().unwrap().table();
+        let shared = rotation_store(&props[0]);
+        for prop in &props {
+            assert!(prop.precompute_handle().unwrap().table().ptr_eq(&table));
+            assert!(Arc::ptr_eq(&rotation_store(prop), &shared));
+            assert!(view(prop).covers_span(t0, t0 + 3600.0));
+        }
+        assert_eq!(table.store_counts(), (1, 0, false));
+    }
+
+    #[test]
+    #[serial]
+    fn test_share_precomputed_inputs_distinct_models_share_common_stores() {
+        setup_global_test_eop();
+        setup_global_test_spice();
+        let t0 = precompute_epoch();
+        let mut props = [
+            precompute_prop(t0, rotation_step(600.0)),
+            precompute_prop(t0, rotation_step(300.0)),
+            precompute_prop(t0, None),
+            third_body_prop(t0, &[ThirdBody::Sun]),
+            third_body_prop(t0, &[ThirdBody::Sun, ThirdBody::Moon]),
+        ];
+
+        share_precomputed_inputs(props.iter_mut(), t0 + 3600.0).unwrap();
+
+        assert!(props[2].precompute_handle().is_none());
+        let table = props[0].precompute_handle().unwrap().table();
+        for i in [1, 3, 4] {
+            assert!(props[i].precompute_handle().unwrap().table().ptr_eq(&table));
+            assert!(view(&props[i]).covers_span(t0, t0 + 3600.0));
+        }
+        assert_eq!(table.store_counts(), (2, 2, false));
+
+        let coarse = rotation_store(&props[0]);
+        assert!(!Arc::ptr_eq(&coarse, &rotation_store(&props[1])));
+        assert!(Arc::ptr_eq(&coarse, &rotation_store(&props[3])));
+        assert!(Arc::ptr_eq(&coarse, &rotation_store(&props[4])));
+
+        let sun = |prop: &DNumericalOrbitPropagator| {
+            Arc::clone(
+                view(prop)
+                    .ephemeris_store(&ChannelRole::ThirdBody(0))
+                    .unwrap(),
+            )
+        };
+        assert!(Arc::ptr_eq(&sun(&props[3]), &sun(&props[4])));
     }
 
     #[test]
     #[parallel]
-    fn test_attach_precomputed_mid_propagation_matches_unattached() {
+    fn test_set_table_mid_propagation_matches_private() {
         setup_global_test_eop();
         let t0 = precompute_epoch();
         let mut attached = precompute_prop(t0, rotation_step(600.0));
-        let mut own = precompute_prop(t0, rotation_step(600.0));
+        let mut private = precompute_prop(t0, rotation_step(600.0));
         attached.propagate_to(t0 + 3600.0).unwrap();
-        own.propagate_to(t0 + 3600.0).unwrap();
+        private.propagate_to(t0 + 3600.0).unwrap();
 
-        let mut inputs = PrecomputedInputs::new(&attached.precompute_key().unwrap());
-        inputs.ensure(t0 + 3600.0, t0 + 86400.0).unwrap();
-        let inputs = Arc::new(inputs);
-        attached.attach_precomputed(Arc::clone(&inputs)).unwrap();
+        let handle = Arc::clone(attached.precompute_handle().unwrap());
+        let table = PrecomputeTable::new();
+        let inputs = table
+            .view(handle.needs(), t0 + 3600.0, t0 + 86400.0)
+            .unwrap();
+        handle.set_table(table);
 
         attached.propagate_to(t0 + 86400.0).unwrap();
-        own.propagate_to(t0 + 86400.0).unwrap();
+        private.propagate_to(t0 + 86400.0).unwrap();
 
         assert!(Arc::ptr_eq(
-            &attached.precomputed_inputs().unwrap(),
-            &inputs
+            &rotation_store(&attached),
+            inputs.rotation_store().unwrap()
         ));
-        assert_eq!(attached.current_epoch(), own.current_epoch());
-        assert_eq!(attached.current_state(), own.current_state());
+        assert_states_bitwise_equal(&attached, &private);
     }
 
     #[test]
@@ -969,7 +1048,7 @@ mod tests {
             .map(|_| precompute_prop(t0, rotation_step(600.0)))
             .collect();
         share_precomputed_inputs(props.iter_mut(), t0 + 86400.0).unwrap();
-        let shared = props[0].precomputed_inputs().unwrap();
+        let shared = rotation_store(&props[0]);
 
         for prop in &mut props {
             prop.propagate_to(t0 + 43200.0).unwrap();
@@ -977,7 +1056,7 @@ mod tests {
 
         for prop in &props {
             assert_eq!(prop.current_epoch(), t0 + 43200.0);
-            assert!(Arc::ptr_eq(&prop.precomputed_inputs().unwrap(), &shared));
+            assert!(Arc::ptr_eq(&rotation_store(prop), &shared));
         }
     }
 
@@ -1000,9 +1079,9 @@ mod tests {
             prop.propagate_to(target).unwrap();
         }
 
-        let shared = parallel_props[0].precomputed_inputs().unwrap();
+        let shared = rotation_store(&parallel_props[0]);
         for (par, ser) in parallel_props.iter().zip(&serial_props) {
-            assert!(Arc::ptr_eq(&par.precomputed_inputs().unwrap(), &shared));
+            assert!(Arc::ptr_eq(&rotation_store(par), &shared));
             assert_eq!(par.current_epoch(), target);
             assert_eq!(ser.current_epoch(), target);
             assert_eq!(par.current_state(), ser.current_state());
@@ -1020,10 +1099,10 @@ mod tests {
         stopped.add_event_detector(Box::new(DTimeEvent::new(t0 + 600.0, "Stop").set_terminal()));
         stopped.propagate_to(t0 + 1200.0).unwrap();
         assert!(stopped.is_terminated());
-        assert!(stopped.precompute_key().is_none());
         let stopped_epoch = stopped.current_epoch();
-        let stopped_inputs = stopped.precomputed_inputs().unwrap();
-        let stopped_nodes = stopped.precomputed_nodes_computed();
+        let stopped_table = stopped.precompute_handle().unwrap().table();
+        let stopped_store = rotation_store(&stopped);
+        let stopped_nodes = view(&stopped).rotation_nodes_computed();
 
         let mut props = vec![
             stopped,
@@ -1033,16 +1112,27 @@ mod tests {
         par_propagate_to_d(&mut props, target).unwrap();
 
         assert_eq!(props[0].current_epoch(), stopped_epoch);
-        assert!(Arc::ptr_eq(
-            &props[0].precomputed_inputs().unwrap(),
-            &stopped_inputs
-        ));
-        assert_eq!(props[0].precomputed_nodes_computed(), stopped_nodes);
+        assert!(
+            props[0]
+                .precompute_handle()
+                .unwrap()
+                .table()
+                .ptr_eq(&stopped_table)
+        );
+        assert!(Arc::ptr_eq(&rotation_store(&props[0]), &stopped_store));
+        assert_eq!(view(&props[0]).rotation_nodes_computed(), stopped_nodes);
 
-        let shared = props[1].precomputed_inputs().unwrap();
+        let shared = view(&props[1]);
+        assert!(
+            !props[1]
+                .precompute_handle()
+                .unwrap()
+                .table()
+                .ptr_eq(&stopped_table)
+        );
         assert!(Arc::ptr_eq(
-            &props[2].precomputed_inputs().unwrap(),
-            &shared
+            &rotation_store(&props[2]),
+            shared.rotation_store().unwrap()
         ));
         assert!(shared.covers_span(t0 + 3600.0, target));
         assert!(!shared.covers(stopped_epoch));
@@ -1074,10 +1164,10 @@ mod tests {
             prop.propagate_to(target).unwrap();
         }
 
-        let shared = parallel_props[0].precomputed_inputs().unwrap();
-        assert!(shared.covers_span(t0, t0 + 7200.0));
+        let shared = rotation_store(&parallel_props[0]);
+        assert!(view(&parallel_props[0]).covers_span(t0, t0 + 7200.0));
         for (par, ser) in parallel_props.iter().zip(&serial_props) {
-            assert!(Arc::ptr_eq(&par.precomputed_inputs().unwrap(), &shared));
+            assert!(Arc::ptr_eq(&rotation_store(par), &shared));
             assert_eq!(par.current_epoch(), target);
             assert_eq!(par.current_state(), ser.current_state());
         }
@@ -1101,16 +1191,16 @@ mod tests {
         let mut serial_props = build();
 
         par_propagate_to_d(&mut parallel_props, first).unwrap();
-        let shared = parallel_props[0].precomputed_inputs().unwrap();
-        let nodes = parallel_props[0].precomputed_nodes_computed();
+        let shared = rotation_store(&parallel_props[0]);
+        let nodes = view(&parallel_props[0]).rotation_nodes_computed();
         assert_eq!(nodes, 3);
 
         for i in 1..=60 {
             let target = first + i as f64;
             par_propagate_to_d(&mut parallel_props, target).unwrap();
             for par in &parallel_props {
-                assert!(Arc::ptr_eq(&par.precomputed_inputs().unwrap(), &shared));
-                assert_eq!(par.precomputed_nodes_computed(), nodes);
+                assert!(Arc::ptr_eq(&rotation_store(par), &shared));
+                assert_eq!(view(par).rotation_nodes_computed(), nodes);
             }
         }
 
@@ -1129,11 +1219,72 @@ mod tests {
 
     #[test]
     #[serial]
+    fn test_par_propagate_to_d_precompute_spans_per_needs() {
+        // de440s ends on 2150-01-22. The Sun member's span lies inside it and
+        // the rotation-only member's span reaches past it; the two share one
+        // table, and the Sun store must cover only the Sun member's span.
+        setup_global_test_eop();
+        crate::utils::testing::setup_global_test_spice();
+        let target = Epoch::from_datetime(2150, 1, 21, 0, 0, 0.0, 0.0, TimeSystem::UTC);
+        let build = || -> Vec<DNumericalOrbitPropagator> {
+            let oe = na::Vector6::new(R_EARTH + 500e3, 0.001, 97.8, 15.0, 30.0, 45.0);
+            let state = state_koe_to_eci(oe, AngleFormat::Degrees);
+            let sun = DNumericalOrbitPropagator::new(
+                target - 3600.0,
+                DVector::from_column_slice(state.as_slice()),
+                precompute_rk4_30s(),
+                ForceModelConfig {
+                    third_body: Some(vec![
+                        crate::propagators::force_model_config::ThirdBody::Sun.into(),
+                    ]),
+                    precompute: Some(PrecomputeConfig {
+                        frame_rotation_step: None,
+                        ..PrecomputeConfig::default()
+                    }),
+                    ..ForceModelConfig::earth_gravity()
+                },
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            vec![
+                sun,
+                precompute_prop(target + 3.0 * 86400.0, rotation_step(600.0)),
+            ]
+        };
+        let mut parallel_props = build();
+        let mut serial_props = build();
+
+        par_propagate_to_d(&mut parallel_props, target).unwrap();
+        for prop in &mut serial_props {
+            prop.propagate_to(target).unwrap();
+        }
+
+        let table = parallel_props[0].precompute_handle().unwrap().table();
+        assert!(
+            parallel_props[1]
+                .precompute_handle()
+                .unwrap()
+                .table()
+                .ptr_eq(&table)
+        );
+        for (par, ser) in parallel_props.iter().zip(&serial_props) {
+            assert_eq!(par.current_epoch(), target);
+            for (a, b) in par.current_state().iter().zip(ser.current_state().iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
     fn test_par_propagate_to_d_precompute_table_error_propagates() {
         // de440s ends on 2150-01-22, so the shared Sun ephemeris table cannot
         // be built over this span and no propagator advances.
         setup_global_test_eop();
-        crate::utils::testing::setup_global_test_spice();
+        setup_global_test_spice();
         let t0 = Epoch::from_datetime(2150, 1, 21, 0, 0, 0.0, 0.0, TimeSystem::UTC);
         let oe = na::Vector6::new(R_EARTH + 500e3, 0.001, 97.8, 15.0, 30.0, 45.0);
         let state = state_koe_to_eci(oe, AngleFormat::Degrees);
@@ -1144,9 +1295,7 @@ mod tests {
                     DVector::from_column_slice(state.as_slice()),
                     precompute_rk4_30s(),
                     ForceModelConfig {
-                        third_body: Some(vec![
-                            crate::propagators::force_model_config::ThirdBody::Sun.into(),
-                        ]),
+                        third_body: Some(vec![ThirdBody::Sun.into()]),
                         precompute: Some(PrecomputeConfig::default()),
                         ..ForceModelConfig::earth_gravity()
                     },
@@ -1162,6 +1311,76 @@ mod tests {
         assert!(par_propagate_to_d(&mut props, t0 + 2.0 * 86400.0).is_err());
         for prop in &props {
             assert_eq!(prop.current_epoch(), t0);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_par_propagate_to_d_distinct_models_matches_serial() {
+        setup_global_test_eop();
+        setup_global_test_spice();
+        let t0 = precompute_epoch();
+        let target = t0 + 7200.0;
+        let build = || -> Vec<DNumericalOrbitPropagator> {
+            vec![
+                third_body_prop(t0, &[ThirdBody::Sun]),
+                third_body_prop(t0 + 600.0, &[ThirdBody::Sun, ThirdBody::Moon]),
+                third_body_prop(t0 + 1200.0, &[ThirdBody::Sun]),
+                third_body_prop(t0 + 1800.0, &[ThirdBody::Sun, ThirdBody::Moon]),
+            ]
+        };
+        let mut parallel_props = build();
+        let mut serial_props = build();
+
+        par_propagate_to_d(&mut parallel_props, target).unwrap();
+        for prop in &mut serial_props {
+            prop.propagate_to(target).unwrap();
+        }
+
+        let table = parallel_props[0].precompute_handle().unwrap().table();
+        for (par, ser) in parallel_props.iter().zip(&serial_props) {
+            assert!(par.precompute_handle().unwrap().table().ptr_eq(&table));
+            assert_eq!(par.current_epoch(), target);
+            assert_states_bitwise_equal(par, ser);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_par_propagate_to_d_on_demand_extension_no_deadlock() {
+        // Members read one table and run on the brahe thread pool as in
+        // par_propagate_to_d, but without share_precomputed_inputs covering
+        // their span first. Each member therefore computes table nodes on the
+        // pool while the others lock the same table.
+        setup_global_test_eop();
+        setup_global_test_spice();
+        let t0 = precompute_epoch();
+        let target = t0 + 3600.0;
+        let build = || -> Vec<DNumericalOrbitPropagator> {
+            (0..16)
+                .map(|i| third_body_prop(t0 + 60.0 * i as f64, &[ThirdBody::Sun, ThirdBody::Moon]))
+                .collect()
+        };
+        let mut shared_props = build();
+        let mut private_props = build();
+        let table = PrecomputeTable::new();
+        for prop in &shared_props {
+            prop.precompute_handle().unwrap().set_table(table.clone());
+        }
+
+        get_thread_pool().install(|| {
+            shared_props
+                .par_iter_mut()
+                .for_each(|prop| prop.propagate_to(target).unwrap())
+        });
+        for prop in &mut private_props {
+            prop.propagate_to(target).unwrap();
+        }
+
+        for (shared, private) in shared_props.iter().zip(&private_props) {
+            assert!(shared.precompute_handle().unwrap().table().ptr_eq(&table));
+            assert_eq!(shared.current_epoch(), target);
+            assert_states_bitwise_equal(shared, private);
         }
     }
 }

@@ -1,7 +1,7 @@
-At epoch 2026-12-07 11:02:07.105 UTC:
-  x_pole: 4.789493013232381e-07 arcseconds
-  y_pole: 1.6456853025754715e-06 arcseconds
-  dut1: -0.09918326735837153 seconds
-  length of day: 1.9619364207043047e-09 seconds
-  dX: 8.237935109388822e-10 arcseconds
-  dY: 0.0015665 arcseconds
+At epoch 2026-12-13 15:28:18.351 UTC:
+  x_pole: 4.499131066617547e-07 arcseconds
+  y_pole: 1.6690445017212564e-06 arcseconds
+  dut1: -0.1022021564883948 seconds
+  length of day: 2.121761171009851e-09 seconds
+  dX: 6.47165188002908e-10 arcseconds
+  dY: 0.0003736 arcseconds

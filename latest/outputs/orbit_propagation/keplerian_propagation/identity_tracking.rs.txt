@@ -1,3 +1,3 @@
 Name: Some("Satellite-A")
 ID: Some(12345)
-UUID: Some(01a25029-2ce3-74df-90ee-dade6609be58)
+UUID: Some(01a27003-5bfd-755a-ae80-8e2497d2db3f)

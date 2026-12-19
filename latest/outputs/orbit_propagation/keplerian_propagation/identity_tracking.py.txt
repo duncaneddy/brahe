@@ -1,3 +1,3 @@
 Name: Satellite-A
 ID: 12345
-UUID: 01a27006-28ab-7358-9e84-c0940d0fed3d
+UUID: 01a28d33-dd44-735c-b5bd-248b45daa9dc

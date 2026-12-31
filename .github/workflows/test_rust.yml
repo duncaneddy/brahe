@@ -87,7 +87,7 @@ jobs:
             # is stabilized, and remove the nightly-specific coverage-rust job.
             # -   name: Upload coverage to Codecov
             #     if: matrix.os == 'ubuntu-latest'
-            #     uses: codecov/codecov-action@v7.1.1
+            #     uses: codecov/codecov-action@v7.2.0
             #     env:
             #         CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
             #     with:
@@ -159,7 +159,7 @@ jobs:
                 # so its coverage is measured in the python-rust combined flag.
                 run: cargo +nightly llvm-cov -p brahe --lcov --output-path lcov.info
             -   name: Upload coverage to Codecov
-                uses: codecov/codecov-action@v7.1.1
+                uses: codecov/codecov-action@v7.2.0
                 env:
                     CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
                 with:

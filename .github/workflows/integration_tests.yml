@@ -122,7 +122,7 @@ jobs:
 
             -   name: Upload integration coverage to Codecov
                 if: matrix.os == 'ubuntu-latest'
-                uses: codecov/codecov-action@v7.1.1
+                uses: codecov/codecov-action@v7.2.0
                 env:
                     CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
                 with:
@@ -262,7 +262,7 @@ jobs:
 
             -   name: Upload Python integration coverage to Codecov
                 if: matrix.python-version == env.PYTHON_COVERAGE_VERSION
-                uses: codecov/codecov-action@v7.1.1
+                uses: codecov/codecov-action@v7.2.0
                 env:
                     CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
                 with:
@@ -274,7 +274,7 @@ jobs:
 
             -   name: Upload Python-Rust integration coverage to Codecov
                 if: matrix.python-version == env.PYTHON_COVERAGE_VERSION
-                uses: codecov/codecov-action@v7.1.1
+                uses: codecov/codecov-action@v7.2.0
                 env:
                     CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
                 with:

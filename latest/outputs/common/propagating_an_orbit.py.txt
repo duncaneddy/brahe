@@ -1,5 +1,5 @@
-Epoch: 2026-12-31 08:59:55.771 UTC, Position (ECI): -1514.38 km, -1475.59 km, 6753.03 km
-Epoch: 2026-12-31 09:00:55.771 UTC, Position (ECI): -1935.70 km, -1568.01 km, 6623.80 km
-Epoch: 2026-12-31 09:01:55.771 UTC, Position (ECI): -2349.19 km, -1654.08 km, 6467.76 km
-Epoch: 2026-12-31 09:02:55.771 UTC, Position (ECI): -2753.17 km, -1733.46 km, 6285.55 km
-Propagation complete. Final epoch: 2027-01-07 09:02:55.771 UTC
+Epoch: 2027-01-01 09:17:47.936 UTC, Position (ECI): -1514.38 km, -1475.59 km, 6753.03 km
+Epoch: 2027-01-01 09:18:47.936 UTC, Position (ECI): -1935.70 km, -1568.01 km, 6623.80 km
+Epoch: 2027-01-01 09:19:47.936 UTC, Position (ECI): -2349.19 km, -1654.08 km, 6467.76 km
+Epoch: 2027-01-01 09:20:47.936 UTC, Position (ECI): -2753.17 km, -1733.46 km, 6285.55 km
+Propagation complete. Final epoch: 2027-01-08 09:20:47.936 UTC

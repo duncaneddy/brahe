@@ -1,4 +1,4 @@
 Exported GeoJSON:
-{"geometry":{"coordinates":[-122.4194,37.7749,0.0],"type":"Point"},"properties":{"id":1,"name":"San Francisco","uuid":"01a2cb4f-a61b-731f-a0e0-34d42811f769"},"type":"Feature"}
+{"geometry":{"coordinates":[-122.4194,37.7749,0.0],"type":"Point"},"properties":{"id":1,"name":"San Francisco","uuid":"01a2d085-707f-7034-8fa0-61d1a52747d3"},"type":"Feature"}
 
 Reloaded: San Francisco (ID: 1)
